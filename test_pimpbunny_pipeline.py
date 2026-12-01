@@ -234,6 +234,7 @@ class TestPimpBunnyPipeline(unittest.TestCase):
         async def run():
             with (
                 mock.patch.object(bot, "ENABLE_STREAM_UPLOAD", True),
+                mock.patch.object(bot, "supabase_client", None),
                 mock.patch.object(bot, "resolve_media_stream_info", side_effect=fake_resolve),
                 mock.patch.object(bot, "download_video", side_effect=fake_download),
             ):

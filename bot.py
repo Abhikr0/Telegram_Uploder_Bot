@@ -55,10 +55,25 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-load_dotenv()
+def _parse_admin_ids(raw: str) -> list[int]:
+    ids = []
+    for part in (raw or "").replace('"', "").replace("'", "").split(","):
+        part = part.strip()
+        if part:
+            try:
+                ids.append(int(part))
+            except ValueError:
+                pass
+    return ids
+
+
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_FILE)
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+_raw_bot_id = BOT_TOKEN.split(":", 1)[0].strip()
+BOT_USER_ID: int | None = int(_raw_bot_id) if _raw_bot_id.isdigit() else None
 raw_storage = os.getenv("STORAGE_CHANNEL_ID", "")
 STORAGE_CHANNELS = []
 for x in raw_storage.replace('"', '').replace("'", "").split(","):
@@ -69,7 +84,7 @@ for x in raw_storage.replace('"', '').replace("'", "").split(","):
         except ValueError:
             pass
 STORAGE_CHANNEL_ID = STORAGE_CHANNELS[0] if STORAGE_CHANNELS else 0
-ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
+ADMIN_IDS = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 IS_TERMUX = bool(os.getenv("TERMUX_VERSION")) or "com.termux" in os.getenv("PREFIX", "")
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -91,6 +106,7 @@ ENABLE_STREAM_UPLOAD = os.getenv(
 STREAM_CONCURRENCY = _env_int("STREAM_CONCURRENCY", 1 if IS_TERMUX else 2)
 DOWNLOAD_CONCURRENCY = _env_int("DOWNLOAD_CONCURRENCY", 2 if IS_TERMUX else 3)
 UPLOAD_CONCURRENCY = _env_int("UPLOAD_CONCURRENCY", 1 if IS_TERMUX else 2)
+MAX_CONCURRENT_TASKS = _env_int("MAX_CONCURRENT_TASKS", 1)
 MTPROTO_CONNECTIONS = _env_int("MTPROTO_CONNECTIONS", 2 if IS_TERMUX else 4)
 MTPROTO_PIPELINE_DEPTH = _env_int("MTPROTO_PIPELINE_DEPTH", 2)
 HTTP_STREAM_CONNECTIONS = _env_int("HTTP_STREAM_CONNECTIONS", 3 if IS_TERMUX else 6)
@@ -122,6 +138,58 @@ class SupabaseRestClient:
                 f"{self.base_url}/rest/v1/{table}",
                 headers=headers,
                 json=row,
+            )
+            resp.raise_for_status()
+
+    async def select(self, table: str, params: dict | None = None) -> list[dict]:
+        async with httpx.AsyncClient(timeout=15.0) as http_client:
+            resp = await http_client.get(
+                f"{self.base_url}/rest/v1/{table}",
+                headers=self.headers,
+                params=params,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, list) else []
+
+    async def upsert(
+        self,
+        table: str,
+        rows: dict | list[dict],
+        on_conflict: str,
+        ignore_duplicates: bool = False,
+    ) -> None:
+        if not rows:
+            return
+        resolution = "ignore-duplicates" if ignore_duplicates else "merge-duplicates"
+        headers = {**self.headers, "Prefer": f"resolution={resolution},return=minimal"}
+        async with httpx.AsyncClient(timeout=15.0) as http_client:
+            resp = await http_client.post(
+                f"{self.base_url}/rest/v1/{table}",
+                headers=headers,
+                params={"on_conflict": on_conflict},
+                json=rows,
+            )
+            resp.raise_for_status()
+
+    async def delete(self, table: str, params: dict) -> None:
+        headers = {**self.headers, "Prefer": "return=minimal"}
+        async with httpx.AsyncClient(timeout=15.0) as http_client:
+            resp = await http_client.delete(
+                f"{self.base_url}/rest/v1/{table}",
+                headers=headers,
+                params=params,
+            )
+            resp.raise_for_status()
+
+    async def update(self, table: str, params: dict, values: dict) -> None:
+        headers = {**self.headers, "Prefer": "return=minimal"}
+        async with httpx.AsyncClient(timeout=15.0) as http_client:
+            resp = await http_client.patch(
+                f"{self.base_url}/rest/v1/{table}",
+                headers=headers,
+                params=params,
+                json=values,
             )
             resp.raise_for_status()
 
@@ -188,7 +256,53 @@ class BoundedDict(dict):
 
 USER_STATES = BoundedDict(500)
 RUNNING_TASKS = BoundedDict(500)
+ACTIVE_TASKS = BoundedDict(500)
+DB_ACTIVE_TASKS = BoundedDict(500)
+_RECENTLY_FINISHED_TASKS = BoundedDict(100)
 LAST_TASK_INFO = BoundedDict(500)
+ADMIN_NAMES_CACHE = BoundedDict(500)
+TASK_QUEUE: list[dict] = []
+_BG_DB_TASKS: set[asyncio.Task] = set()
+_QUEUE_LOCK: asyncio.Lock | None = None
+DOWNLOAD_QUEUE_FILE = Path(__file__).parent / "download_queue.json"
+DOWNLOAD_QUEUE_TABLE = "download_queue"
+_supabase_queue_missing_warned = False
+
+
+class _QueuedChatEvent:
+    """Lightweight event proxy when resuming DB-persisted queue jobs."""
+
+    def __init__(self, chat_id: int, sender_id: int, sender=None, msg_id: int = 0):
+        self.chat_id = int(chat_id or sender_id)
+        self.sender_id = int(sender_id)
+        self.sender = sender
+        self.id = int(msg_id or 0)
+        self.is_group = self.chat_id < 0 and str(self.chat_id).startswith("-100")
+
+    async def get_sender(self):
+        return self.sender
+
+    async def respond(self, text, **kwargs):
+        if client.is_connected():
+            return await client.send_message(self.chat_id, text, **kwargs)
+        return None
+
+
+def _to_iso_ts(ts=None) -> str:
+    if isinstance(ts, (int, float)) and ts > 0:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_ts(val, default: int | None = None) -> int:
+    if isinstance(val, (int, float)):
+        return int(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return int(datetime.fromisoformat(val.strip().replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    return int(time.time()) if default is None else default
 
 class BarPositionManager:
     def __init__(self, max_bars=6):
@@ -226,43 +340,6 @@ def _esc(val) -> str:
     """Escape dynamic text for Telegram HTML parse mode."""
     return html.escape(str(val or ""), quote=False)
 
-def _shorten_url(url: str, max_len: int = 46) -> str:
-    """Trim scheme and long URLs cleanly for compact UI cards."""
-    clean = re.sub(r"^https?://", "", str(url or "")).rstrip("/")
-    if len(clean) <= max_len:
-        return clean
-    return clean[: max_len - 1].rstrip() + "…"
-
-def _telegram_channel_url(chat_id, topic_id=None) -> str | None:
-    """Build a t.me/c/ link for supergroups/channels (-100...), optionally targeting a topic."""
-    if not chat_id or not str(chat_id).startswith("-100"):
-        return None
-    clean_id = str(abs(int(chat_id)))[3:]
-    if topic_id:
-        return f"https://t.me/c/{clean_id}/{int(topic_id)}"
-    return f"https://t.me/c/{clean_id}"
-
-def _get_temp_cache_mb() -> float:
-    """Return total temporary cache size in MB."""
-    if not os.path.exists(DOWNLOAD_DIR):
-        return 0.0
-    try:
-        total_b = sum(f.stat().st_size for f in Path(DOWNLOAD_DIR).glob("**/*") if f.is_file())
-        return round(total_b / (1024 * 1024), 1)
-    except Exception:
-        return 0.0
-
-async def _render_or_edit(event, text: str, buttons=None):
-    """Edit the existing message for callback events, or send a new response otherwise."""
-    if isinstance(event, events.CallbackQuery.Event):
-        try:
-            return await event.edit(text, parse_mode='html', buttons=buttons, link_preview=False)
-        except errors.MessageNotModifiedError:
-            return None
-        except Exception:
-            pass
-    return await event.respond(text, parse_mode='html', buttons=buttons, link_preview=False)
-
 def _extract_target_and_topic(event) -> tuple[int, int | None]:
     """Resolve upload destination chat and forum topic from a command event."""
     dest_id = STORAGE_CHANNEL_ID
@@ -283,23 +360,916 @@ async def _resolve_forum_dest(event) -> int:
             return cid
     return STORAGE_CHANNEL_ID
 
-def is_admin(user_id):
+async def _resolve_admin_label(event, user_id: int) -> str:
+    """Resolve a human-readable label for the admin who started a task."""
+    cached = ADMIN_NAMES_CACHE.get(user_id)
+    if cached:
+        return cached
+    sender = getattr(event, "sender", None)
+    if sender is None and hasattr(event, "get_sender"):
+        try:
+            sender = await event.get_sender()
+        except Exception:
+            sender = None
+    if sender is None and client.is_connected():
+        try:
+            sender = await client.get_entity(user_id)
+        except Exception:
+            sender = None
+    if sender is not None:
+        first = (getattr(sender, "first_name", None) or "").strip()
+        last = (getattr(sender, "last_name", None) or "").strip()
+        username = (getattr(sender, "username", None) or "").strip()
+        full_name = f"{first} {last}".strip()
+        if full_name and username:
+            label = f"{full_name} (@{username})"
+        elif username:
+            label = f"@{username}"
+        elif full_name:
+            label = full_name
+        else:
+            label = str(user_id)
+        ADMIN_NAMES_CACHE[user_id] = label
+        return label
+    return str(user_id)
+
+def _format_admin_display(user_id, admin_label: str) -> str:
+    if admin_label and str(admin_label) != str(user_id):
+        return f"{_esc(admin_label)} (<code>{user_id}</code>)"
+    return f"<code>{user_id}</code>"
+
+def _get_live_active_tasks() -> list[dict]:
+    """Return active task records from memory, cross-instance DB snapshots, and RUNNING_TASKS."""
+    live = []
+    seen_users = set()
+    seen_ids = set()
+    for info in list(ACTIVE_TASKS.values()):
+        task_obj = info.get("task")
+        if task_obj is not None and hasattr(task_obj, "done") and task_obj.done():
+            continue
+        live.append(info)
+        if info.get("task_id"):
+            seen_ids.add(str(info["task_id"]))
+        if info.get("user_id") is not None:
+            seen_users.add(info["user_id"])
+    for tid, info in list(DB_ACTIVE_TASKS.items()):
+        if str(tid) in seen_ids or str(tid) in _RECENTLY_FINISHED_TASKS:
+            continue
+        live.append(info)
+        seen_ids.add(str(tid))
+        if info.get("user_id") is not None:
+            seen_users.add(info["user_id"])
+    for uid, task_obj in list(RUNNING_TASKS.items()):
+        if uid in seen_users:
+            continue
+        if task_obj is not None and hasattr(task_obj, "done") and task_obj.done():
+            continue
+        live.append({
+            "user_id": uid,
+            "admin": ADMIN_NAMES_CACHE.get(uid) or str(uid),
+            "url": "",
+            "stage": "running",
+            "state": None,
+            "pending_items": None,
+        })
+    return live
+
+def _task_metrics(info: dict) -> tuple[int, int, int, int, int, float]:
+    """Return (done, left, active_now, queued_waiting, upload_q, pct) for a task record."""
+    state = info.get("state") or {}
+    total = int(state.get("total") or 0)
+    done = int(state.get("uploaded") or 0) + int(state.get("skipped") or 0) + int(state.get("failed") or 0)
+    left = max(0, total - done)
+    active_now = len(state.get("active_downloads") or {}) + len(state.get("active_uploads") or {})
+    max_queued = max(0, left - active_now)
+    pending_items = info.get("pending_items")
+    upload_q_obj = info.get("upload_queue")
+    raw_upload_q = upload_q_obj.qsize() if upload_q_obj is not None else 0
+    if pending_items is not None:
+        upload_q = min(raw_upload_q, max(0, max_queued - len(pending_items)))
+        queued = min(len(pending_items) + upload_q, max_queued)
+    else:
+        upload_q = min(raw_upload_q, max_queued)
+        queued = max_queued
+
+    dl_ratios = state.get("active_dl_ratios") or {}
+    up_ratios = state.get("active_up_ratios") or {}
+    if state.get("progress_pct_override") is not None and not dl_ratios and not up_ratios:
+        pct = min(100.0, max(0.0, float(state["progress_pct_override"])))
+    else:
+        partial = sum(float(r) for r in up_ratios.values()) + 0.5 * sum(
+            float(r) for k, r in dl_ratios.items() if k not in up_ratios
+        )
+        partial = min(float(left), max(0.0, partial))
+        pct = min(100.0, ((done + partial) / total) * 100.0) if total > 0 else 0.0
+    return done, left, active_now, queued, upload_q, pct
+
+def _extract_current_file(info: dict) -> str:
+    state = info.get("state") or {}
+    up_names = list((state.get("active_uploads") or {}).keys())
+    dl_names = list((state.get("active_downloads") or {}).keys())
+    active_names = up_names + [n for n in dl_names if n not in up_names]
+    if active_names:
+        summary = ", ".join(str(n) for n in active_names[:2])
+        if len(active_names) > 2:
+            summary += f" +{len(active_names) - 2} more"
+        return summary
+    return str(info.get("current_file") or "")
+
+def _get_admins_summary(live_tasks: list[dict]) -> str:
+    seen: dict[int | str, str] = {}
+    for t in live_tasks:
+        uid = t.get("user_id")
+        if uid is not None:
+            seen[uid] = _format_admin_display(uid, t.get("admin") or ADMIN_NAMES_CACHE.get(uid) or str(uid))
+    for j in TASK_QUEUE:
+        uid = j.get("user_id")
+        if uid is not None and uid not in seen:
+            seen[uid] = _format_admin_display(uid, j.get("admin") or ADMIN_NAMES_CACHE.get(uid) or str(uid))
+    for uid in ADMIN_IDS:
+        if uid not in seen:
+            seen[uid] = _format_admin_display(uid, ADMIN_NAMES_CACHE.get(uid) or str(uid))
+    return ", ".join(seen.values()) if seen else "Open"
+
+def _format_job_items(job: dict) -> str:
+    if job.get("selected_videos"):
+        return f"{len(job['selected_videos'])} selected"
+    return f"Pages {_esc(job['page_range'])}" if job.get("page_range") else "All"
+
+def _format_job_target(job: dict) -> str:
+    dest_label = job.get("dest_name") or str(job.get("dest") or STORAGE_CHANNEL_ID)
+    topic_title = job.get("topic_title")
+    if topic_title:
+        return f"{_esc(dest_label)} · {_esc(topic_title)}"
+    if job.get("topic_id"):
+        return f"{_esc(dest_label)} · Topic #{job['topic_id']}"
+    return _esc(dest_label)
+
+def _build_active_tasks_block() -> tuple[list[str], int, int, int]:
+    """Build formatted lines for active tasks, admin attribution, percentage, left counts, and queue."""
+    live_tasks = _get_live_active_tasks()
+    if not live_tasks:
+        return [], 0, 0, 0
+
+    lines = []
+    total_left = 0
+    total_queued = 0
+    for idx, info in enumerate(live_tasks, start=1):
+        uid = info.get("user_id", "?")
+        admin_disp = _format_admin_display(uid, info.get("admin") or str(uid))
+        url = info.get("url") or ""
+        url_disp = f"<code>{_esc(url[:48])}{'...' if len(url) > 48 else ''}</code>" if url else "<i>Active task</i>"
+        stage = info.get("stage") or "running"
+        state = info.get("state")
+
+        lines.append(f"<b>{idx}. Started by:</b> {admin_disp}")
+        lines.append(f"   • <b>Source:</b> {url_disp}")
+        if info.get("dest"):
+            lines.append(f"   • <b>Target:</b> {_format_job_target(info)}")
+
+        if stage == "scanning" or not state:
+            lines.append(f"   • <b>Status:</b> {'🔍 Scanning source... (0.0%)' if stage == 'scanning' else '⚙️ Running...'}")
+            continue
+
+        cur_file = _extract_current_file(info)
+        if cur_file:
+            lines.append(f"   • <b>Current File:</b> <code>{_esc(cur_file[:48])}{'...' if len(cur_file) > 48 else ''}</code>")
+
+        total = int(state.get("total") or 0)
+        done, left, active_now, queued, upload_q, pct = _task_metrics(info)
+        total_left += left
+        total_queued += queued
+
+        active_dl_items = list((state.get("active_downloads") or {}).items())
+        active_up_items = list((state.get("active_uploads") or {}).items())
+        done_blocks = int((pct / 100.0) * 10)
+        pct_bar = f"<code>[{'🟦' * done_blocks}{'⬜' * (10 - done_blocks)}] {pct:.1f}%</code>"
+
+        prog_parts = [pct_bar, f"{done}/{total} done", f"<b>Left:</b> <code>{left}</code>"]
+        if state.get("uploaded"):
+            prog_parts.append(f"📤 {state['uploaded']}")
+        if state.get("skipped"):
+            prog_parts.append(f"⏩ {state['skipped']}")
+        if state.get("failed"):
+            prog_parts.append(f"❌ {state['failed']}")
+        lines.append(f"   • <b>Progress:</b> {' · '.join(prog_parts)}")
+
+        queue_line = f"<b>Active:</b> <code>{active_now}</code> (📥 {len(active_dl_items)} · 🚀 {len(active_up_items)}) · <b>Waiting:</b> <code>{queued}</code>"
+        if upload_q > 0:
+            queue_line += f" (📤 {upload_q} buffered)"
+        lines.append(f"   • {queue_line}")
+
+        for v_name, pbar in active_dl_items[:2]:
+            lines.append(f"   • 📥 <code>{_esc(str(v_name)[:22])}</code> {pbar}")
+        for v_name, pbar in active_up_items[:2]:
+            lines.append(f"   • 🚀 <code>{_esc(str(v_name)[:22])}</code> {pbar}")
+
+        pending_vals = list((info.get("pending_items") or {}).values())
+        if pending_vals:
+            preview = ", ".join(f"<code>{_esc(str(n)[:22])}</code>" for n in pending_vals[:2])
+            if len(pending_vals) > 2:
+                preview += f" +{len(pending_vals) - 2} more"
+            lines.append(f"   • <b>Next in Task:</b> {preview}")
+
+    return lines, len(live_tasks), total_left, total_queued
+
+def _build_queued_tasks_block(limit: int = 5) -> list[str]:
+    """Build formatted lines for upcoming jobs in TASK_QUEUE."""
+    if not TASK_QUEUE:
+        return []
+    lines = []
+    for idx, job in enumerate(TASK_QUEUE[:limit], start=1):
+        admin_disp = _format_admin_display(job.get("user_id", "?"), job.get("admin") or str(job.get("user_id", "?")))
+        url = job.get("url") or ""
+        url_disp = f"<code>{_esc(url[:42])}{'...' if len(url) > 42 else ''}</code>"
+        lines.append(
+            f"<b>#{idx}.</b> {url_disp}\n"
+            f"   • <b>By:</b> {admin_disp} · <b>Items:</b> {_format_job_items(job)} · <b>To:</b> {_format_job_target(job)}"
+        )
+    if len(TASK_QUEUE) > limit:
+        lines.append(f"<i>...and {len(TASK_QUEUE) - limit} more queued task(s).</i>")
+    return lines
+
+async def _edit_callback_msg(event, text: str, buttons=None) -> None:
     try:
-        load_dotenv(override=True)
-        raw_admins = os.getenv("ADMIN_IDS", "")
-        admin_list = [int(x.strip()) for x in raw_admins.split(",") if x.strip()]
+        await event.edit(text, parse_mode='html', buttons=buttons)
+    except errors.MessageNotModifiedError:
+        pass
+    except Exception:
+        await event.respond(text, parse_mode='html', buttons=buttons)
+
+async def _build_status_view(header: str = "📡 <b>Bot & Task Status</b>", refresh_data: bytes = b"status_refresh") -> tuple[str, list]:
+    await _refresh_queue_from_db()
+    total_idx = await _get_supabase_media_count()
+    live_tasks = _get_live_active_tasks()
+    task_lines, active_count, total_left, total_queued = _build_active_tasks_block()
+    queued_job_lines = _build_queued_tasks_block(limit=5)
+    mode_label = "⚡ RAM Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk Queue"
+
+    lines = [
+        header,
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"• <b>Active Tasks:</b> <code>{active_count}</code>  ·  <b>Upcoming Queue:</b> <code>{len(TASK_QUEUE)}</code>",
+        f"• <b>Items Left (Active):</b> <code>{total_left}</code>  ·  <b>Waiting:</b> <code>{total_queued}</code>",
+        f"• <b>Admins:</b> {_get_admins_summary(live_tasks)}",
+        f"• <b>Queue DB:</b> {'🟢 Supabase Synced' if supabase_client else '⚪ Local JSON'}",
+        f"• <b>Pipeline:</b> {mode_label}",
+        f"• <b>Storage Channels:</b> <code>{', '.join(str(c) for c in STORAGE_CHANNELS) or 'Not set'}</code>",
+        f"• <b>Indexed Videos:</b> <code>{total_idx}</code>",
+        f"• <b>Temp Download Dir:</b> <code>{_esc(DOWNLOAD_DIR)}</code>",
+        f"• <b>Mistral AI:</b> {'⚡ Active' if MISTRAL_API_KEY else '⚪ Disabled'}",
+    ]
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+    if task_lines:
+        lines.append("🚀 <b>Current Running Task(s):</b>")
+        lines.extend(task_lines)
+    else:
+        lines.append("<i>No active downloads or uploads right now.</i>")
+    if queued_job_lines:
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+        lines.append(f"🕒 <b>Upcoming Download Queue ({len(TASK_QUEUE)}):</b>")
+        lines.extend(queued_job_lines)
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    buttons = [[
+        Button.inline("🔄 Refresh", refresh_data),
+        Button.inline(f"📋 Queue ({len(TASK_QUEUE)})", b"queue_view:0"),
+    ]]
+    action_row = []
+    if live_tasks and live_tasks[0].get("task_id"):
+        action_row.append(Button.inline("🛑 Cancel Running", f"cancel_active:{live_tasks[0]['task_id']}".encode()))
+    action_row.append(Button.inline("🏠 Main Menu", b"main_menu"))
+    buttons.append(action_row)
+    return "\n".join(lines), buttons
+
+def _build_queue_view(page: int = 0) -> tuple[str, list]:
+    live_tasks = _get_live_active_tasks()
+    task_lines, active_count, _, _ = _build_active_tasks_block()
+    total_q = len(TASK_QUEUE)
+    page_size = 5
+    total_pages = max(1, (total_q + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start_idx = page * page_size
+    end_idx = min(total_q, start_idx + page_size)
+
+    lines = [
+        f"📋 <b>Download Queue Manager</b> ({total_q} queued)",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"• <b>Admins:</b> {_get_admins_summary(live_tasks)}",
+        f"• <b>Queue DB:</b> {'🟢 Supabase Synced' if supabase_client else '⚪ Local JSON'}",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if task_lines:
+        lines.append("🚀 <b>Currently Running:</b>")
+        lines.extend(task_lines)
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+    else:
+        lines.append("🚀 <b>Currently Running:</b> <i>Idle</i>")
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    buttons = []
+    if total_q == 0:
+        lines.append("<i>Upcoming queue is empty. Paste any link or tap New Download to add one.</i>")
+    else:
+        lines.append(f"🕒 <b>Upcoming Queue (Page {page + 1}/{total_pages}):</b>")
+        for idx in range(start_idx, end_idx):
+            job = TASK_QUEUE[idx]
+            admin_disp = _format_admin_display(job.get("user_id", "?"), job.get("admin") or str(job.get("user_id", "?")))
+            url = job.get("url") or ""
+            short_url = url[:38] + ("..." if len(url) > 38 else "")
+            lines.append(
+                f"<b>#{idx + 1}.</b> <code>{_esc(short_url)}</code>\n"
+                f"   • <b>By:</b> {admin_disp} · <b>Items:</b> {_format_job_items(job)} · <b>To:</b> {_format_job_target(job)}"
+            )
+            btn_label = re.sub(r"^https?://", "", url)[:22] or f"Task {idx + 1}"
+            buttons.append([Button.inline(f"✏️ #{idx + 1} {btn_label}", f"q_item:{job['queue_id']}".encode())])
+
+        if total_pages > 1:
+            nav_row = []
+            if page > 0:
+                nav_row.append(Button.inline("◀️ Prev", f"queue_view:{page - 1}".encode()))
+            nav_row.append(Button.inline(f"📄 {page + 1}/{total_pages}", b"noop"))
+            if page < total_pages - 1:
+                nav_row.append(Button.inline("Next ▶️", f"queue_view:{page + 1}".encode()))
+            buttons.append(nav_row)
+
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+    ctrl_row = [Button.inline("🔄 Refresh", f"queue_view:{page}".encode())]
+    if total_q > 0:
+        ctrl_row.append(Button.inline("🧹 Clear Queue", b"q_clear"))
+    buttons.append(ctrl_row)
+
+    bottom_row = [Button.inline("📡 Status", b"status_refresh")]
+    live_tasks = _get_live_active_tasks()
+    if active_count and live_tasks[0].get("task_id"):
+        bottom_row.append(Button.inline("🛑 Cancel Running", f"cancel_active:{live_tasks[0]['task_id']}".encode()))
+    bottom_row.append(Button.inline("🏠 Main Menu", b"main_menu"))
+    buttons.append(bottom_row)
+    return "\n".join(lines), buttons
+
+def _find_queued_job(qid: str) -> tuple[int, dict | None]:
+    for idx, job in enumerate(TASK_QUEUE):
+        if job.get("queue_id") == qid:
+            return idx, job
+    return -1, None
+
+def _build_queue_item_view(qid: str) -> tuple[str | None, list]:
+    idx, job = _find_queued_job(qid)
+    if job is None:
+        return None, []
+    admin_disp = _format_admin_display(job.get("user_id", "?"), job.get("admin") or str(job.get("user_id", "?")))
+    text = (
+        f"✏️ <b>Edit Queued Task (#{idx + 1} of {len(TASK_QUEUE)})</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Added by:</b> {admin_disp}\n"
+        f"• <b>Source:</b> <code>{_esc(job.get('url', ''))}</code>\n"
+        f"• <b>Items:</b> {_format_job_items(job)}\n"
+        f"• <b>Target:</b> {_format_job_target(job)}\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    buttons = [[
+        Button.inline("⬆️ Up", f"q_up:{qid}".encode()),
+        Button.inline("⬇️ Down", f"q_down:{qid}".encode()),
+        Button.inline("⏫ Run Next", f"q_top:{qid}".encode()),
+    ]]
+    edit_row = [Button.inline("🔗 Edit URL", f"q_url:{qid}".encode())]
+    if not job.get("selected_videos"):
+        edit_row.append(Button.inline("📄 Edit Pages", f"q_range:{qid}".encode()))
+    edit_row.append(Button.inline("🗑️ Remove", f"q_del:{qid}".encode()))
+    buttons.append(edit_row)
+    buttons.append([Button.inline("‹ Back to Queue", b"queue_view:0")])
+    return text, buttons
+
+def _get_queue_lock() -> asyncio.Lock:
+    global _QUEUE_LOCK
+    loop = asyncio.get_running_loop()
+    if _QUEUE_LOCK is None or getattr(_QUEUE_LOCK, "_bot_loop", None) is not loop:
+        _QUEUE_LOCK = asyncio.Lock()
+        _QUEUE_LOCK._bot_loop = loop
+    return _QUEUE_LOCK
+
+def _schedule_db_task(coro) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coro.close()
+        return
+    task = loop.create_task(coro)
+    _BG_DB_TASKS.add(task)
+    task.add_done_callback(_BG_DB_TASKS.discard)
+
+def _reset_supabase_queue_warning() -> None:
+    global _supabase_queue_missing_warned
+    _supabase_queue_missing_warned = False
+
+def _log_supabase_queue_error(action: str, err: Exception) -> None:
+    global _supabase_queue_missing_warned
+    if isinstance(err, httpx.HTTPStatusError) and err.response.status_code == 404 and "PGRST205" in (err.response.text or ""):
+        if not _supabase_queue_missing_warned:
+            logger.warning(
+                "Supabase table 'download_queue' does not exist yet; run supabase_download_queue.sql "
+                "in Supabase SQL Editor. Using download_queue.json fallback."
+            )
+            _supabase_queue_missing_warned = True
+        return
+    logger.warning(f"Supabase download_queue {action} failed (using local fallback): {err}")
+
+def _safe_json_val(val):
+    if val is None:
+        return None
+    try:
+        return json.loads(json.dumps(val, default=str))
+    except Exception:
+        return None
+
+def _job_to_supabase_row(job: dict, position: int) -> dict:
+    qid = str(job.get("queue_id") or job.get("task_id") or uuid.uuid4().hex[:8])
+    chat_id = job.get("chat_id")
+    if chat_id is None and job.get("event") is not None:
+        chat_id = getattr(job["event"], "chat_id", None) or getattr(job["event"], "sender_id", None)
+    sel = _safe_json_val(job.get("selected_videos"))
+    total_items = len(sel) if isinstance(sel, list) else 0
+    return {
+        "task_id": qid,
+        "status": "queued",
+        "position": int(position),
+        "user_id": int(job.get("user_id") or 0),
+        "admin_label": str(job.get("admin") or job.get("user_id") or "?"),
+        "chat_id": int(chat_id) if chat_id is not None else None,
+        "url": str(job.get("url") or ""),
+        "page_range": job.get("page_range"),
+        "dest_id": int(job.get("dest") or 0),
+        "dest_name": job.get("dest_name"),
+        "topic_id": int(job["topic_id"]) if job.get("topic_id") is not None else None,
+        "topic_title": job.get("topic_title"),
+        "selected_videos": sel,
+        "current_file": None,
+        "progress_pct": 0.0,
+        "total_items": total_items,
+        "done_items": 0,
+        "left_items": total_items,
+        "active_downloads": {},
+        "active_uploads": {},
+        "pending_items": [],
+        "queued_at": _to_iso_ts(job.get("queued_at")),
+        "started_at": None,
+        "updated_at": _to_iso_ts(),
+    }
+
+def _active_info_to_supabase_row(info: dict) -> dict:
+    tid = str(info.get("task_id") or uuid.uuid4().hex[:8])
+    state = info.get("state") or {}
+    stage = info.get("stage") or "running"
+    status = "scanning" if stage == "scanning" or not state else "running"
+    total = int(state.get("total") or 0)
+    if state:
+        done, left, _, _, _, pct = _task_metrics(info)
+    else:
+        done, left, pct = 0, 0, 0.0
+    pending_vals = [str(v) for v in list((info.get("pending_items") or {}).values())[:25]]
+    chat_id = info.get("chat_id")
+    if chat_id is None and info.get("event") is not None:
+        chat_id = getattr(info["event"], "chat_id", None) or getattr(info["event"], "sender_id", None)
+    return {
+        "task_id": tid,
+        "status": status,
+        "position": 0,
+        "user_id": int(info.get("user_id") or 0),
+        "admin_label": str(info.get("admin") or info.get("user_id") or "?"),
+        "chat_id": int(chat_id) if chat_id is not None else None,
+        "url": str(info.get("url") or ""),
+        "page_range": info.get("page_range"),
+        "dest_id": int(info.get("dest") or 0),
+        "dest_name": info.get("dest_name"),
+        "topic_id": int(info["topic_id"]) if info.get("topic_id") is not None else None,
+        "topic_title": info.get("topic_title"),
+        "selected_videos": None,
+        "current_file": _extract_current_file(info) or None,
+        "progress_pct": round(float(pct), 2),
+        "total_items": total,
+        "done_items": done,
+        "left_items": left,
+        "active_downloads": _safe_json_val(state.get("active_downloads") or {}) or {},
+        "active_uploads": _safe_json_val(state.get("active_uploads") or {}) or {},
+        "pending_items": pending_vals,
+        "queued_at": _to_iso_ts(info.get("queued_at") or info.get("started_at")),
+        "started_at": _to_iso_ts(info.get("started_at")),
+        "updated_at": _to_iso_ts(),
+    }
+
+def _supabase_row_to_queued_job(row: dict, old_events: dict | None = None) -> dict:
+    qid = str(row.get("task_id") or row.get("queue_id") or uuid.uuid4().hex[:8])
+    uid = int(row.get("user_id") or 0)
+    chat_id = row.get("chat_id")
+    if chat_id is None:
+        chat_id = uid
+    admin_label = str(row.get("admin_label") or row.get("admin") or uid)
+    if uid and admin_label and admin_label != str(uid):
+        ADMIN_NAMES_CACHE.setdefault(uid, admin_label)
+    ev = (old_events or {}).get(qid)
+    if ev is None:
+        ev = _QueuedChatEvent(chat_id=chat_id, sender_id=uid)
+    sel = row.get("selected_videos")
+    if not isinstance(sel, list):
+        sel = None
+    return {
+        "queue_id": qid,
+        "event": ev,
+        "chat_id": int(chat_id),
+        "user_id": uid,
+        "admin": admin_label,
+        "url": str(row.get("url") or ""),
+        "page_range": row.get("page_range"),
+        "dest": int(row.get("dest_id") if row.get("dest_id") is not None else (row.get("dest") or 0)),
+        "dest_name": row.get("dest_name"),
+        "selected_videos": sel,
+        "topic_id": int(row["topic_id"]) if row.get("topic_id") is not None else None,
+        "topic_title": row.get("topic_title"),
+        "queued_at": _parse_iso_ts(row.get("queued_at")),
+    }
+
+def _supabase_row_to_active_info(row: dict) -> dict:
+    tid = str(row.get("task_id") or uuid.uuid4().hex[:8])
+    uid = int(row.get("user_id") or 0)
+    admin_label = str(row.get("admin_label") or row.get("admin") or uid)
+    if uid and admin_label and admin_label != str(uid):
+        ADMIN_NAMES_CACHE.setdefault(uid, admin_label)
+    status = str(row.get("status") or "running")
+    total = int(row.get("total_items") or 0)
+    done = int(row.get("done_items") or 0)
+    left = int(row.get("left_items") if row.get("left_items") is not None else max(0, total - done))
+    pct = float(row.get("progress_pct") or 0.0)
+    active_dl = row.get("active_downloads") if isinstance(row.get("active_downloads"), dict) else {}
+    active_up = row.get("active_uploads") if isinstance(row.get("active_uploads"), dict) else {}
+    pending_list = row.get("pending_items") if isinstance(row.get("pending_items"), list) else []
+    pending_map = {idx: name for idx, name in enumerate(pending_list)}
+    state = None
+    if status == "running" or total > 0 or active_dl or active_up:
+        state = {
+            "total": total,
+            "downloaded": done,
+            "uploaded": done,
+            "skipped": 0,
+            "failed": 0,
+            "active_downloads": active_dl,
+            "active_uploads": active_up,
+            "progress_pct_override": pct,
+        }
+    return {
+        "task_id": tid,
+        "task": None,
+        "from_db": True,
+        "user_id": uid,
+        "admin": admin_label,
+        "url": str(row.get("url") or ""),
+        "page_range": row.get("page_range"),
+        "dest": int(row.get("dest_id") or 0),
+        "dest_name": row.get("dest_name"),
+        "topic_id": int(row["topic_id"]) if row.get("topic_id") is not None else None,
+        "topic_title": row.get("topic_title"),
+        "current_file": row.get("current_file"),
+        "stage": "scanning" if status == "scanning" else "running",
+        "state": state,
+        "pending_items": pending_map,
+        "upload_queue": None,
+        "started_at": _parse_iso_ts(row.get("started_at")),
+    }
+
+def _save_queue_to_local_file() -> None:
+    try:
+        if not TASK_QUEUE and not DOWNLOAD_QUEUE_FILE.exists():
+            return
+        payload = [_job_to_supabase_row(job, idx) for idx, job in enumerate(TASK_QUEUE, start=1)]
+        with open(DOWNLOAD_QUEUE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"Error saving download_queue.json: {e}")
+
+def _load_queue_from_local_file(old_events: dict | None = None) -> list[dict]:
+    if not DOWNLOAD_QUEUE_FILE.exists():
+        return []
+    try:
+        with open(DOWNLOAD_QUEUE_FILE, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+        if isinstance(rows, list):
+            return [_supabase_row_to_queued_job(r, old_events=old_events) for r in rows if isinstance(r, dict)]
+    except Exception as e:
+        logger.error(f"Error loading download_queue.json: {e}")
+    return []
+
+async def _upsert_queue_rows_to_supabase(rows: dict | list[dict], action: str) -> bool:
+    if not supabase_client or not rows:
+        return False
+    try:
+        await supabase_client.upsert(DOWNLOAD_QUEUE_TABLE, rows, on_conflict="task_id")
+        _reset_supabase_queue_warning()
+        return True
+    except Exception as e:
+        _log_supabase_queue_error(action, e)
+        return False
+
+async def _persist_queued_job_to_db(job: dict, position: int) -> None:
+    async with _get_queue_lock():
+        _save_queue_to_local_file()
+        await _upsert_queue_rows_to_supabase(_job_to_supabase_row(job, position), action="enqueue")
+
+async def _sync_queue_order_to_db_locked() -> None:
+    _save_queue_to_local_file()
+    if not supabase_client or not TASK_QUEUE:
+        return
+    rows = [_job_to_supabase_row(job, idx) for idx, job in enumerate(TASK_QUEUE, start=1)]
+    await _upsert_queue_rows_to_supabase(rows, action="reorder")
+
+async def _sync_queue_order_to_db() -> None:
+    async with _get_queue_lock():
+        await _sync_queue_order_to_db_locked()
+
+async def _sync_active_task_to_db(info: dict) -> None:
+    if not supabase_client or not info or not info.get("task_id"):
+        return
+    tid = str(info["task_id"])
+    if tid in _RECENTLY_FINISHED_TASKS:
+        return
+    row = _active_info_to_supabase_row(info)
+    info["current_file"] = row.get("current_file")
+    await _upsert_queue_rows_to_supabase(row, action="active_sync")
+
+async def _delete_task_from_db(task_id: str) -> None:
+    if not supabase_client or not task_id:
+        return
+    try:
+        await supabase_client.delete(DOWNLOAD_QUEUE_TABLE, params={"task_id": f"eq.{task_id}"})
+        _reset_supabase_queue_warning()
+    except Exception as e:
+        _log_supabase_queue_error("delete", e)
+
+async def _clear_queued_jobs_in_db() -> None:
+    async with _get_queue_lock():
+        _save_queue_to_local_file()
+        if not supabase_client:
+            return
+        try:
+            await supabase_client.delete(DOWNLOAD_QUEUE_TABLE, params={"status": "eq.queued"})
+            _reset_supabase_queue_warning()
+        except Exception as e:
+            _log_supabase_queue_error("clear", e)
+
+async def _refresh_queue_from_db_locked(include_active: bool = True) -> None:
+    if not supabase_client:
+        return
+    now = time.time()
+    for tid, ts in list(_RECENTLY_FINISHED_TASKS.items()):
+        if now - ts > 15.0:
+            _RECENTLY_FINISHED_TASKS.pop(tid, None)
+    try:
+        rows = await supabase_client.select(
+            DOWNLOAD_QUEUE_TABLE,
+            params={"order": "position.asc,queued_at.asc"},
+        )
+        _reset_supabase_queue_warning()
+    except Exception as e:
+        _log_supabase_queue_error("refresh", e)
+        return
+
+    old_events = {j["queue_id"]: j.get("event") for j in TASK_QUEUE if j.get("event") is not None}
+    old_selected = {j["queue_id"]: j.get("selected_videos") for j in TASK_QUEUE if j.get("selected_videos") is not None}
+    active_ids = {str(k) for k in ACTIVE_TASKS.keys()}
+    queued_jobs = []
+    db_active = {}
+    for row in rows:
+        tid = str(row.get("task_id") or "")
+        if not tid or tid in _RECENTLY_FINISHED_TASKS:
+            continue
+        status = str(row.get("status") or "queued")
+        if status == "queued":
+            if tid in active_ids:
+                continue
+            job = _supabase_row_to_queued_job(row, old_events=old_events)
+            if job.get("selected_videos") is None and tid in old_selected:
+                job["selected_videos"] = old_selected[tid]
+            queued_jobs.append(job)
+        elif include_active and status in ("scanning", "running"):
+            if tid not in active_ids:
+                db_active[tid] = _supabase_row_to_active_info(row)
+
+    TASK_QUEUE[:] = queued_jobs
+    DB_ACTIVE_TASKS.clear()
+    DB_ACTIVE_TASKS.update(db_active)
+    _save_queue_to_local_file()
+
+async def _refresh_queue_from_db(include_active: bool = True) -> None:
+    if not supabase_client:
+        return
+    async with _get_queue_lock():
+        await _refresh_queue_from_db_locked(include_active=include_active)
+
+async def _sync_after_pump(finished_task_id: str | None = None, launched_ids: list[str] | None = None) -> None:
+    need_pump = False
+    async with _get_queue_lock():
+        if finished_task_id:
+            await _delete_task_from_db(finished_task_id)
+        for tid in (launched_ids or []):
+            info = ACTIVE_TASKS.get(tid)
+            if info is not None:
+                await _sync_active_task_to_db(info)
+        if not launched_ids and not TASK_QUEUE and len(_get_live_active_tasks()) < MAX_CONCURRENT_TASKS:
+            await _refresh_queue_from_db_locked(include_active=False)
+            if TASK_QUEUE:
+                need_pump = True
+        await _sync_queue_order_to_db_locked()
+    if need_pump:
+        _pump_task_queue()
+
+async def sync_download_queue_on_startup() -> int:
+    """Clean stale active DB rows from prior runs, restore persisted queued tasks, and start if ready."""
+    restored = []
+    if supabase_client:
+        try:
+            stale = await supabase_client.select(
+                DOWNLOAD_QUEUE_TABLE,
+                params={"status": "in.(scanning,running)", "select": "task_id"},
+            )
+            if stale:
+                logger.warning(f"Cleared {len(stale)} interrupted active task(s) in Supabase from previous run.")
+                await supabase_client.delete(DOWNLOAD_QUEUE_TABLE, params={"status": "in.(scanning,running)"})
+            rows = await supabase_client.select(
+                DOWNLOAD_QUEUE_TABLE,
+                params={"status": "eq.queued", "order": "position.asc,queued_at.asc"},
+            )
+            _reset_supabase_queue_warning()
+            if rows:
+                restored = [_supabase_row_to_queued_job(r) for r in rows]
+            else:
+                local_jobs = _load_queue_from_local_file()
+                if local_jobs:
+                    restored = local_jobs
+        except Exception as e:
+            _log_supabase_queue_error("startup_sync", e)
+            restored = _load_queue_from_local_file()
+    else:
+        restored = _load_queue_from_local_file()
+
+    async with _get_queue_lock():
+        TASK_QUEUE[:] = restored
+        DB_ACTIVE_TASKS.clear()
+        if restored:
+            await _sync_queue_order_to_db_locked()
+        else:
+            _save_queue_to_local_file()
+
+    if restored:
+        logger.info(f"Restored {len(restored)} queued download task(s); launching queue.")
+        _pump_task_queue()
+    return len(restored)
+
+def _launch_job(job: dict) -> asyncio.Task:
+    task_id = job["queue_id"]
+    user_id = job["user_id"]
+    chat_id = job.get("chat_id")
+    ev = job.get("event")
+    if chat_id is None and ev is not None:
+        chat_id = getattr(ev, "chat_id", None) or user_id
+    if ev is None:
+        ev = _QueuedChatEvent(chat_id=chat_id or user_id, sender_id=user_id)
+        job["event"] = ev
+    task_info = {
+        "task_id": task_id,
+        "task": None,
+        "event": ev,
+        "chat_id": chat_id or user_id,
+        "user_id": user_id,
+        "admin": job["admin"],
+        "url": job["url"],
+        "page_range": job.get("page_range"),
+        "dest": job["dest"],
+        "dest_name": job.get("dest_name"),
+        "topic_id": job.get("topic_id"),
+        "topic_title": job.get("topic_title"),
+        "current_file": None,
+        "stage": "scanning",
+        "state": None,
+        "pending_items": None,
+        "upload_queue": None,
+        "queued_at": job.get("queued_at"),
+        "started_at": time.time(),
+    }
+    ACTIVE_TASKS[task_id] = task_info
+
+    async def _runner():
+        cur = asyncio.current_task()
+        task_info["task"] = cur
+        RUNNING_TASKS[user_id] = cur
+        await download_and_upload(
+            ev,
+            job["url"],
+            job["page_range"],
+            job["dest"],
+            selected_videos=job.get("selected_videos"),
+            topic_id=job.get("topic_id"),
+            _task_info=task_info,
+        )
+
+    task = asyncio.create_task(_runner())
+    task_info["task"] = task
+    RUNNING_TASKS[user_id] = task
+    return task
+
+def _pump_task_queue(finished_task_id: str | None = None) -> None:
+    launched_ids: list[str] = []
+    while TASK_QUEUE and len(_get_live_active_tasks()) < MAX_CONCURRENT_TASKS:
+        next_job = TASK_QUEUE.pop(0)
+        _launch_job(next_job)
+        launched_ids.append(next_job["queue_id"])
+    if launched_ids or finished_task_id:
+        _save_queue_to_local_file()
+        _schedule_db_task(_sync_after_pump(finished_task_id=finished_task_id, launched_ids=launched_ids))
+
+def _format_queued_reply(job: dict, position: int) -> tuple[str, list]:
+    admin_disp = _format_admin_display(job.get("user_id", "?"), job.get("admin") or str(job.get("user_id", "?")))
+    lines = [
+        f"🕒 <b>Added to Download Queue (#{position})</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"• <b>Added by:</b> {admin_disp}",
+        f"• <b>Source:</b> <code>{_esc(job.get('url', ''))}</code>",
+        f"• <b>Items:</b> {_format_job_items(job)}",
+        f"• <b>Target:</b> {_format_job_target(job)}",
+    ]
+    running_lines, _, _, _ = _build_active_tasks_block()
+    if running_lines:
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+        lines.append("🚀 <b>Currently Running:</b>")
+        lines.extend(running_lines)
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+    buttons = [[
+        Button.inline(f"📋 Edit Queue ({len(TASK_QUEUE)})", b"queue_view:0"),
+        Button.inline("📡 Status", b"status_refresh"),
+    ]]
+    return "\n".join(lines), buttons
+
+async def enqueue_download_task(
+    event,
+    url: str,
+    page_range_str: str | None,
+    target_channel_id=None,
+    selected_videos=None,
+    topic_id=None,
+    topic_title: str | None = None,
+) -> tuple[bool, int, dict]:
+    """Start a download task immediately if a slot is free, or persist it to the shared queue."""
+    await _refresh_queue_from_db()
+    user_id = event.sender_id
+    chat_id = getattr(event, "chat_id", None) or user_id
+    dest = target_channel_id if target_channel_id is not None else STORAGE_CHANNEL_ID
+    admin_label = await _resolve_admin_label(event, user_id)
+    dest_name = await get_chat_title_cached(dest) if dest else str(dest)
+    resolved_topic_title = topic_title
+    if topic_id and not resolved_topic_title and dest:
+        resolved_topic_title = await get_forum_topic_title(dest, topic_id)
+
+    job = {
+        "queue_id": uuid.uuid4().hex[:8],
+        "event": event,
+        "chat_id": int(chat_id),
+        "user_id": user_id,
+        "admin": admin_label,
+        "url": url,
+        "page_range": None if selected_videos else page_range_str,
+        "dest": dest,
+        "dest_name": dest_name,
+        "selected_videos": selected_videos,
+        "topic_id": topic_id,
+        "topic_title": resolved_topic_title,
+        "queued_at": time.time(),
+    }
+    if len(_get_live_active_tasks()) < MAX_CONCURRENT_TASKS and not TASK_QUEUE:
+        _launch_job(job)
+        await _sync_active_task_to_db(ACTIVE_TASKS[job["queue_id"]])
+        return False, 0, job
+    TASK_QUEUE.append(job)
+    pos = len(TASK_QUEUE)
+    await _persist_queued_job_to_db(job, pos)
+    return True, pos, job
+
+def is_admin(user_id):
+    if BOT_USER_ID is not None and user_id == BOT_USER_ID:
+        return False
+    try:
+        load_dotenv(ENV_FILE, override=True)
+        admin_list = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
         return not admin_list or user_id in admin_list
     except Exception:
         return not ADMIN_IDS or user_id in ADMIN_IDS
 
 async def check_admin_or_notify(event):
+    if getattr(event, "out", False) or (BOT_USER_ID is not None and event.sender_id == BOT_USER_ID):
+        return False
     if is_admin(event.sender_id):
         return True
     await event.respond(
-        "⛔ <b>Access Restricted</b>\n"
-        f"<blockquote>Your User ID: <code>{event.sender_id}</code>\n"
-        "Ask the administrator to add it to <code>ADMIN_IDS</code>.</blockquote>",
-        parse_mode='html',
+        f"⛔ <b>Access Restricted</b>\n\n"
+        f"Your Telegram User ID is: <code>{event.sender_id}</code>\n"
+        f"To enable access, add this ID to <code>ADMIN_IDS</code> in <code>.env</code> or ask the bot administrator.",
+        parse_mode='html'
     )
     return False
 
@@ -331,6 +1301,27 @@ async def get_chat_title_cached(chat_id):
         return str(chat_id)
 
 FORUM_TOPICS_FILE = Path(__file__).parent / "forum_topics.json"
+FORUM_TOPICS_TABLE = "forum_topics"
+_supabase_topics_missing_warned = False
+
+
+def _reset_supabase_topic_warning() -> None:
+    global _supabase_topics_missing_warned
+    _supabase_topics_missing_warned = False
+
+
+def _log_supabase_topic_error(action: str, err: Exception) -> None:
+    global _supabase_topics_missing_warned
+    if isinstance(err, httpx.HTTPStatusError) and err.response.status_code == 404 and "PGRST205" in (err.response.text or ""):
+        if not _supabase_topics_missing_warned:
+            logger.warning(
+                "Supabase table 'forum_topics' does not exist yet; run supabase_forum_topics.sql "
+                "in Supabase SQL Editor. Using forum_topics.json fallback."
+            )
+            _supabase_topics_missing_warned = True
+        return
+    logger.warning(f"Supabase forum_topics {action} failed (using local fallback): {err}")
+
 
 def load_forum_topics():
     if not FORUM_TOPICS_FILE.exists():
@@ -342,34 +1333,200 @@ def load_forum_topics():
         logger.error(f"Error loading forum_topics.json: {e}")
         return {}
 
-def save_forum_topic(chat_id, topic_id, title):
-    if not chat_id or not topic_id:
-        return
-    data = load_forum_topics()
-    cid_str = str(chat_id)
-    if cid_str not in data:
-        data[cid_str] = {}
-    data[cid_str][str(topic_id)] = {
-        "id": int(topic_id),
-        "title": str(title).strip() or f"Topic #{topic_id}",
-        "updated_at": int(time.time())
-    }
+
+def _write_forum_topics_file(data: dict) -> None:
     try:
         with open(FORUM_TOPICS_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Error saving forum_topics.json: {e}")
 
-def delete_forum_topic(chat_id, topic_id):
+
+def _cache_forum_topics_locally(chat_id, entries: list[dict], overwrite: bool = True) -> None:
+    if not chat_id or not entries:
+        return
     data = load_forum_topics()
-    cid_str = str(chat_id)
-    if cid_str in data and str(topic_id) in data[cid_str]:
-        del data[cid_str][str(topic_id)]
+    cid_str = str(int(chat_id))
+    chat_map = data.setdefault(cid_str, {})
+    changed = False
+    now_ts = int(time.time())
+    for item in entries:
+        tid = item.get("id")
+        if not tid:
+            continue
+        tid_str = str(int(tid))
+        if not overwrite and tid_str in chat_map:
+            continue
+        prev = chat_map.get(tid_str) if isinstance(chat_map.get(tid_str), dict) else {}
+        updated_entry = {
+            **prev,
+            "id": int(tid),
+            "title": str(item.get("title") or "").strip() or f"Topic #{tid}",
+            "closed": bool(item.get("closed", prev.get("closed", False))),
+            "updated_at": int(item.get("updated_at") or now_ts),
+        }
+        if chat_map.get(tid_str) != updated_entry:
+            chat_map[tid_str] = updated_entry
+            changed = True
+    if changed:
+        _write_forum_topics_file(data)
+
+
+def _topic_to_supabase_row(cid: int, tid: int, title: str, closed: bool = False, updated_at=None) -> dict:
+    return {
+        "chat_id": int(cid),
+        "topic_id": int(tid),
+        "title": str(title or "").strip() or f"Topic #{tid}",
+        "closed": bool(closed),
+        "updated_at": _to_iso_ts(updated_at),
+    }
+
+
+def _supabase_row_to_topic(row: dict, fallback_tid: int | None = None) -> dict:
+    tid = int(row.get("topic_id") if row.get("topic_id") is not None else fallback_tid)
+    return {
+        "id": tid,
+        "title": str(row.get("title") or f"Topic #{tid}").strip() or f"Topic #{tid}",
+        "closed": bool(row.get("closed", False)),
+        "updated_at": _parse_iso_ts(row.get("updated_at")),
+    }
+
+
+async def _upsert_topics_to_supabase(rows: dict | list[dict], action: str, ignore_duplicates: bool = False) -> bool:
+    if not supabase_client or not rows:
+        return False
+    try:
+        await supabase_client.upsert(
+            FORUM_TOPICS_TABLE,
+            rows,
+            on_conflict="chat_id,topic_id",
+            ignore_duplicates=ignore_duplicates,
+        )
+        _reset_supabase_topic_warning()
+        return True
+    except Exception as e:
+        _log_supabase_topic_error(action, e)
+        return False
+
+
+async def _fetch_supabase_topic_row(cid: int, tid: int) -> dict | None:
+    if not supabase_client:
+        return None
+    try:
+        rows = await supabase_client.select(
+            FORUM_TOPICS_TABLE,
+            params={
+                "chat_id": f"eq.{cid}",
+                "topic_id": f"eq.{tid}",
+                "select": "topic_id,title,closed,updated_at",
+                "limit": "1",
+            },
+        )
+        _reset_supabase_topic_warning()
+        if rows:
+            entry = _supabase_row_to_topic(rows[0], fallback_tid=tid)
+            _cache_forum_topics_locally(cid, [entry], overwrite=True)
+            return entry
+    except Exception as e:
+        _log_supabase_topic_error("lookup", e)
+    return None
+
+
+async def get_forum_topic_title(chat_id, topic_id) -> str:
+    if not chat_id or not topic_id:
+        return ""
+    cid, tid = int(chat_id), int(topic_id)
+    stored = load_forum_topics().get(str(cid), {}).get(str(tid))
+    if stored and stored.get("title"):
+        return stored["title"]
+    fetched = await _fetch_supabase_topic_row(cid, tid)
+    return fetched["title"] if fetched else f"Topic #{tid}"
+
+
+async def save_forum_topic(chat_id, topic_id, title, closed: bool = False, overwrite: bool = True):
+    if not chat_id or not topic_id:
+        return
+    cid, tid = int(chat_id), int(topic_id)
+    if not overwrite:
+        if str(tid) in load_forum_topics().get(str(cid), {}):
+            return
+        if await _fetch_supabase_topic_row(cid, tid) is not None:
+            return
+
+    clean_title = str(title).strip() or f"Topic #{tid}"
+    now_ts = int(time.time())
+    _cache_forum_topics_locally(
+        cid,
+        [{"id": tid, "title": clean_title, "closed": bool(closed), "updated_at": now_ts}],
+        overwrite=overwrite,
+    )
+    await _upsert_topics_to_supabase(
+        _topic_to_supabase_row(cid, tid, clean_title, closed=closed, updated_at=now_ts),
+        action="save",
+        ignore_duplicates=not overwrite,
+    )
+
+
+async def delete_forum_topic(chat_id, topic_id):
+    if not chat_id or not topic_id:
+        return
+    cid, tid = int(chat_id), int(topic_id)
+    data = load_forum_topics()
+    cid_str, tid_str = str(cid), str(tid)
+    if cid_str in data and tid_str in data[cid_str]:
+        del data[cid_str][tid_str]
+        _write_forum_topics_file(data)
+    if supabase_client:
         try:
-            with open(FORUM_TOPICS_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+            await supabase_client.delete(
+                FORUM_TOPICS_TABLE,
+                params={"chat_id": f"eq.{cid}", "topic_id": f"eq.{tid}"},
+            )
+            _reset_supabase_topic_warning()
+        except Exception as e:
+            _log_supabase_topic_error("delete", e)
+
+
+async def sync_forum_topics_to_supabase(chat_id=None) -> int:
+    if not supabase_client:
+        return 0
+    data = load_forum_topics()
+    if not data:
+        return 0
+
+    target_cid = str(int(chat_id)) if chat_id else None
+    rows = []
+    for cid_str, topics_map in data.items():
+        if target_cid and cid_str != target_cid:
+            continue
+        if not isinstance(topics_map, dict):
+            continue
+        try:
+            cid = int(cid_str)
+        except ValueError:
+            continue
+        for tid_str, tinfo in topics_map.items():
+            if not isinstance(tinfo, dict):
+                continue
+            try:
+                tid = int(tinfo.get("id") or tid_str)
+            except (TypeError, ValueError):
+                continue
+            rows.append(
+                _topic_to_supabase_row(
+                    cid,
+                    tid,
+                    tinfo.get("title") or f"Topic #{tid}",
+                    closed=bool(tinfo.get("closed", False)),
+                    updated_at=tinfo.get("updated_at") or tinfo.get("created_at"),
+                )
+            )
+
+    if await _upsert_topics_to_supabase(rows, action="sync", ignore_duplicates=True):
+        logger.info(f"Synced {len(rows)} forum topic(s) to Supabase.")
+        return len(rows)
+    return 0
+
 
 async def discover_topics_from_chat(chat_id):
     """
@@ -388,12 +1545,12 @@ async def discover_topics_from_chat(chat_id):
                 continue
             action = getattr(m, 'action', None)
             if isinstance(action, types.MessageActionTopicCreate):
-                save_forum_topic(cid, m.id, action.title)
+                await save_forum_topic(cid, m.id, action.title)
                 discovered.append({'id': m.id, 'title': action.title})
             elif getattr(m, 'reply_to', None) and getattr(m.reply_to, 'forum_topic', False):
                 top_id = getattr(m.reply_to, 'reply_to_top_id', None) or getattr(m.reply_to, 'reply_to_msg_id', None)
-                if top_id and str(top_id) not in load_forum_topics().get(str(cid), {}):
-                    save_forum_topic(cid, top_id, f"Topic #{top_id}")
+                if top_id:
+                    await save_forum_topic(cid, top_id, f"Topic #{top_id}", overwrite=False)
                     discovered.append({'id': top_id, 'title': f"Topic #{top_id}"})
     except Exception as e:
         logger.debug(f"Topic discovery scan error for {chat_id}: {e}")
@@ -423,15 +1580,46 @@ async def get_forum_topics_list(chat_id, limit=40):
                     'title': t.title,
                     'closed': bool(getattr(t, 'closed', False))
                 })
-                save_forum_topic(cid, t.id, t.title)
         if mtproto_topics:
+            _cache_forum_topics_locally(cid, mtproto_topics, overwrite=True)
+            now_ts = int(time.time())
+            await _upsert_topics_to_supabase(
+                [
+                    _topic_to_supabase_row(cid, t["id"], t["title"], closed=t.get("closed", False), updated_at=now_ts)
+                    for t in mtproto_topics
+                ],
+                action="batch_save",
+                ignore_duplicates=False,
+            )
             return mtproto_topics
     except Exception as e:
         # Standard Telegram restriction: Bots are not allowed to call GetForumTopicsRequest
         logger.debug(f"MTProto GetForumTopicsRequest unavailable for bot on {chat_id}: {e}")
 
-    # 2. Check local persistent store
-    all_stored = load_forum_topics().get(cid_str, {})
+    # 2. Check Supabase, then local persistent store
+    local_stored = load_forum_topics().get(cid_str, {})
+    if supabase_client:
+        try:
+            rows = await supabase_client.select(
+                FORUM_TOPICS_TABLE,
+                params={
+                    "chat_id": f"eq.{cid}",
+                    "select": "topic_id,title,closed,updated_at",
+                    "order": "topic_id.desc",
+                    "limit": str(limit),
+                },
+            )
+            _reset_supabase_topic_warning()
+            if rows:
+                topics = [_supabase_row_to_topic(r) for r in rows if r.get("topic_id") is not None]
+                _cache_forum_topics_locally(cid, topics, overwrite=True)
+                return [{"id": t["id"], "title": t["title"], "closed": t["closed"]} for t in topics[:limit]]
+            elif local_stored:
+                await sync_forum_topics_to_supabase(cid)
+        except Exception as e:
+            _log_supabase_topic_error("list", e)
+
+    all_stored = local_stored
     if not all_stored:
         # Try active discovery from recent group messages
         await discover_topics_from_chat(cid)
@@ -465,7 +1653,7 @@ async def create_forum_topic_helper(chat_id, title):
             if data.get("ok"):
                 topic_id = data["result"]["message_thread_id"]
                 logger.info(f"Created forum topic '{clean_title}' via Bot API (ID: {topic_id})")
-                save_forum_topic(cid, topic_id, clean_title)
+                await save_forum_topic(cid, topic_id, clean_title)
                 return topic_id
             else:
                 desc = data.get("description", "")
@@ -509,7 +1697,7 @@ async def create_forum_topic_helper(chat_id, title):
             topic_id = result.id
 
         if topic_id:
-            save_forum_topic(cid, topic_id, clean_title)
+            await save_forum_topic(cid, topic_id, clean_title)
         return topic_id
     except Exception as e:
         logger.error(f"Error creating topic '{title}' in {chat_id}: {e}")
@@ -529,12 +1717,12 @@ def format_bytes(size_bytes: int) -> str:
 
 def get_progress_bar(current, total):
     if not total or total <= 0:
-        return f"<code>[█████░░░░░] {format_bytes(current)}</code>"
+        return f"<code>[{'🟦' * 5}{'⬜' * 5}] {format_bytes(current)}</code>"
     current = min(current, total)
     percentage = current / total
     done = int(percentage * 10)
     remain = 10 - done
-    return f"<code>[{'█' * done}{'░' * remain}] {percentage:.0%} · {format_bytes(current)}/{format_bytes(total)}</code>"
+    return f"<code>[{'🟦' * done}{'⬜' * remain}] {percentage:.1%} ({format_bytes(current)} / {format_bytes(total)})</code>"
 
 _FFMPEG: str | None = None
 _FFPROBE: str | None = None
@@ -849,7 +2037,7 @@ async def _send_video_with_thumb(
 
 
 def render_album_browser(user_id: int):
-    """Render the paginated album files selector with checkbox toggles and clean controls."""
+    """Render the paginated album files selector with checkbox toggles and rich field previews."""
     info = USER_STATES.get(user_id, {})
     url = info.get('url', '')
     videos = info.get('videos', [])
@@ -871,24 +2059,33 @@ def render_album_browser(user_id: int):
         name = vid.get("name") or vid.get("title") or f"File_{i+1}"
         service = vid.get("service") or "media"
         checked = "✅" if i in selected else "◻️"
-        file_lines.append(f"{checked} <b>#{i+1}</b> <code>{_esc(name[:36])}</code> <i>({_esc(service)})</i>")
+        file_lines.append(f"{checked} <b>#{i+1}</b> <code>{_esc(name[:38])}</code> ({_esc(service)})")
 
     file_preview = "\n".join(file_lines) if file_lines else "<i>No files on this page.</i>"
 
     text = (
-        f"<b>📋 Select Files</b>  ·  Page {page + 1}/{total_pages}\n"
-        f"<blockquote><b>Source:</b> <code>{_esc(_shorten_url(url, 44))}</code>\n"
-        f"<b>Selected:</b> <b>{len(selected)}</b> / {total_items} items</blockquote>\n\n"
-        f"{file_preview}"
+        f"📁 <b>Album File Browser (Page {page + 1}/{total_pages})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Source:</b> <code>{_esc(url[:55])}...</code>\n"
+        f"• <b>Total Files:</b> {total_items} items\n"
+        f"• <b>Selected:</b> <b>{len(selected)}</b> / {total_items} items\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{file_preview}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"<i>Tap an item below to toggle selection:</i>"
     )
 
     buttons = []
+    # Video rows with checkboxes
     for i in range(start_idx, end_idx):
         vid = videos[i]
         name = vid.get("name") or vid.get("title") or f"File_{i+1}"
+        display_name = name[:26]
         checked = "✅" if i in selected else "◻️"
-        buttons.append([Button.inline(f"{checked} #{i+1} {name[:28]}", f"sel_tog:{i}".encode())])
+        btn_text = f"{checked} #{i+1} {display_name}"
+        buttons.append([Button.inline(btn_text, f"sel_tog:{i}".encode())])
 
+    # Navigation row
     nav_row = []
     if page > 0:
         nav_row.append(Button.inline("◀️ Prev", f"sel_pg:{page - 1}".encode()))
@@ -897,23 +2094,26 @@ def render_album_browser(user_id: int):
         nav_row.append(Button.inline("Next ▶️", f"sel_pg:{page + 1}".encode()))
     buttons.append(nav_row)
 
+    # Page controls & Select All
     buttons.append([
-        Button.inline(f"☑️ All ({total_items})", b"sel_all_items"),
-        Button.inline("☑️ Page", f"sel_all_pg:{page}".encode()),
-        Button.inline("🔄 Clear", b"sel_clear"),
+        Button.inline(f"✅ Select All ({total_items})", b"sel_all_items"),
+        Button.inline("🔘 Select Page", f"sel_all_pg:{page}".encode()),
+        Button.inline("🔄 Clear", b"sel_clear")
+    ])
+
+    # Download actions
+    buttons.append([
+        Button.inline(f"📥 Download Selected ({len(selected)})", b"sel_confirm")
     ])
     buttons.append([
-        Button.inline(f"⬇️ Download Selected ({len(selected)})", b"sel_confirm"),
-    ])
-    buttons.append([
-        Button.inline(f"⚡ All ({total_items})", b"sel_all_download"),
-        Button.inline("✕ Cancel", b"cancel_flow"),
+        Button.inline(f"🚀 Download All ({total_items})", b"sel_all_download"),
+        Button.inline("🏠 Menu", b"cancel_flow")
     ])
 
     return text, buttons
 
 
-async def download_and_upload(event, url, page_range_str, target_channel_id=None, selected_videos=None, topic_id=None, status_msg=None):
+async def download_and_upload(event, url, page_range_str, target_channel_id=None, selected_videos=None, topic_id=None, _task_info=None):
     user_id = event.sender_id
     LAST_TASK_INFO[user_id] = {
         'url': url,
@@ -922,33 +2122,51 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
         'selected_videos': selected_videos,
         'topic_id': topic_id
     }
-    RUNNING_TASKS[user_id] = asyncio.current_task()
+    current_task = asyncio.current_task()
+    if _task_info is not None:
+        task_info = _task_info
+        task_id = task_info["task_id"]
+        task_info["task"] = current_task
+        task_info.setdefault("started_at", time.time())
+        task_info.setdefault("chat_id", getattr(event, "chat_id", None) or user_id)
+        ACTIVE_TASKS[task_id] = task_info
+    else:
+        task_id = uuid.uuid4().hex[:8]
+        admin_label = await _resolve_admin_label(event, user_id)
+        resolved_dest = target_channel_id if target_channel_id is not None else STORAGE_CHANNEL_ID
+        task_info = {
+            "task_id": task_id,
+            "task": current_task,
+            "event": event,
+            "chat_id": getattr(event, "chat_id", None) or user_id,
+            "user_id": user_id,
+            "admin": admin_label,
+            "url": url,
+            "page_range": page_range_str,
+            "dest": resolved_dest,
+            "dest_name": await get_chat_title_cached(resolved_dest) if resolved_dest else str(resolved_dest),
+            "topic_id": topic_id,
+            "current_file": None,
+            "stage": "scanning",
+            "state": None,
+            "pending_items": None,
+            "upload_queue": None,
+            "started_at": time.time(),
+        }
+        ACTIVE_TASKS[task_id] = task_info
+    RUNNING_TASKS[user_id] = current_task
 
     if target_channel_id is None:
         target_channel_id = STORAGE_CHANNEL_ID
+    await _sync_active_task_to_db(task_info)
 
+    status_msg = None
     temp_dir = None
     status_task = None
-
-    async def _set_status(msg_text: str, buttons=None):
-        nonlocal status_msg
-        if status_msg is None:
-            status_msg = await event.respond(msg_text, parse_mode='html', buttons=buttons, link_preview=False)
-        else:
-            try:
-                await status_msg.edit(msg_text, parse_mode='html', buttons=buttons, link_preview=False)
-            except errors.MessageNotModifiedError:
-                pass
-            except Exception:
-                status_msg = await event.respond(msg_text, parse_mode='html', buttons=buttons, link_preview=False)
-
     try:
         domain, service, cur_user_id, post_id = parse_media_url(url)
         if not domain:
-            await _set_status(
-                "❌ <b>Invalid URL</b>\nSend a valid media, album, or creator link.",
-                buttons=[[Button.inline("🏠 Menu", b"main_menu")]],
-            )
+            await event.respond("❌ <b>Invalid URL.</b>\nSupported formats: Viralchut, Coomer creator/post URLs, Bunkr album/video URLs.", parse_mode='html')
             return
 
         page_range = parse_page_range(page_range_str) if page_range_str else None
@@ -957,34 +2175,23 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
         temp_dir = Path(DOWNLOAD_DIR) / safe_folder
         temp_dir.mkdir(parents=True, exist_ok=True)
 
-        cancel_markup = [[Button.inline("🛑 Cancel Task", b"cancel_task")]]
-
         if selected_videos:
             videos = selected_videos
-            await _set_status(
-                f"<b>📦 Preparing Pipeline</b>\n<blockquote>Queued <b>{len(videos)}</b> selected item(s)…</blockquote>",
-                buttons=cancel_markup,
-            )
+            status_msg = await event.respond(f"📦 <b>Starting download of {len(videos)} selected files...</b>", parse_mode='html')
         else:
-            await _set_status(
-                f"<b>🔍 Scanning Source</b>\n<blockquote><code>{_esc(service)}</code> · <code>{_esc(cur_user_id)}</code></blockquote>",
-                buttons=cancel_markup,
-            )
+            status_msg = await event.respond(f"🔍 <b>Scraping:</b> {_esc(service)}/{_esc(cur_user_id)}...", parse_mode='html')
 
             posts = await fetch_all_posts(domain, service, cur_user_id, page_range, post_id=post_id)
             if not posts:
-                await _set_status("❌ <b>No posts found.</b>", buttons=[[Button.inline("🏠 Menu", b"main_menu")]])
+                await status_msg.edit("❌ No posts found.")
                 return
 
             videos = extract_video_urls(domain, posts)
             if not videos:
-                await _set_status("⚠️ <b>No downloadable videos found.</b>", buttons=[[Button.inline("🏠 Menu", b"main_menu")]])
+                await status_msg.edit("⚠ No videos found in posts.")
                 return
 
-            await _set_status(
-                f"<b>📦 Starting Pipeline</b>\n<blockquote>Found <b>{len(videos)}</b> video(s)…</blockquote>",
-                buttons=cancel_markup,
-            )
+            await status_msg.edit(f"📦 Found {len(videos)} videos. Starting parallel optimized download & upload...")
 
         # Shared progress state
         state = {
@@ -995,54 +2202,59 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
             "failed": 0,
             "active_downloads": {},  # video_name: progress_str
             "active_uploads": {},    # video_name: progress_str
+            "active_dl_ratios": {},  # video_name: float (0.0 - 1.0)
+            "active_up_ratios": {},  # video_name: float (0.0 - 1.0)
             "running": True
         }
+        pending_items = {
+            idx: (v.get("name") or v.get("title") or f"video_{idx + 1}")
+            for idx, v in enumerate(videos)
+        }
+        task_info["stage"] = "running"
+        task_info["state"] = state
+        task_info["pending_items"] = pending_items
+        await _sync_active_task_to_db(task_info)
+
+        cancel_button = [Button.inline("🛑 Cancel Task", b"cancel_task")]
 
         # Background status updater (throttled to avoid FloodWait)
         async def status_updater():
             last_text = ""
-            mode_label = "⚡ Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk"
             while state["running"]:
-                processed = state["uploaded"] + state["skipped"] + state["failed"]
-                summary = (
-                    f"<b>Done:</b> {processed}/{state['total']}  ·  "
-                    f"<b>Fetched:</b> {state['downloaded']}  ·  "
-                    f"<b>Uploaded:</b> {state['uploaded']}"
+                text = (
+                    f"📊 <b>Pipeline Progress ({'⚡ RAM Stream' if ENABLE_STREAM_UPLOAD else '💾 Disk Pipeline'}):</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📥 <b>Processed:</b> {state['downloaded']}/{state['total']} videos\n"
+                    f"📤 <b>Uploaded:</b> {state['uploaded']}/{state['total']} videos\n"
                 )
                 if state["skipped"] > 0:
-                    summary += f"  ·  <b>Skipped:</b> {state['skipped']}"
+                    text += f"⏩ <b>Skipped:</b> {state['skipped']}\n"
                 if state["failed"] > 0:
-                    summary += f"  ·  <b>Failed:</b> {state['failed']}"
-
-                lines = [
-                    f"<b>📊 Upload Progress</b>  ·  {mode_label}",
-                    f"<blockquote>{summary}</blockquote>",
-                ]
+                    text += f"❌ <b>Failed:</b> {state['failed']}\n"
+                text += "━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
 
                 active_dl = list(state["active_downloads"].items())
                 if active_dl:
-                    lines.append("")
-                    lines.append("<b>📥 Downloading</b>")
+                    text += "<b>📥 Active Downloads:</b>\n"
                     for v_name, pbar in active_dl[:3]:
-                        lines.append(f"• <code>{_esc(v_name[:28])}</code>\n  {pbar}")
+                        text += f"• <code>{_esc(v_name[:24])}...</code>\n  {pbar}\n"
+                    text += "\n"
 
                 active_up = list(state["active_uploads"].items())
                 if active_up:
-                    lines.append("")
-                    lines.append("<b>🚀 Uploading</b>")
+                    text += "<b>🚀 Active Uploads:</b>\n"
                     for v_name, pbar in active_up[:3]:
-                        lines.append(f"• <code>{_esc(v_name[:28])}</code>\n  {pbar}")
-
-                text = "\n".join(lines)
+                        text += f"• <code>{_esc(v_name[:24])}...</code>\n  {pbar}\n"
 
                 if text != last_text and status_msg is not None:
                     try:
-                        await status_msg.edit(text, parse_mode='html', buttons=cancel_markup, link_preview=False)
+                        await status_msg.edit(text, parse_mode='html', buttons=cancel_button)
                         last_text = text
                     except errors.FloodWaitError as fwe:
                         await asyncio.sleep(fwe.seconds)
                     except Exception:
                         pass
+                await _sync_active_task_to_db(task_info)
                 await asyncio.sleep(3.0)
 
         status_task = asyncio.create_task(status_updater())
@@ -1061,6 +2273,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
             last_dl_pbar_time = [0.0]
             def dl_progress_callback(current, total):
+                if total:
+                    state["active_dl_ratios"][vid_name] = min(1.0, max(0.0, current / total))
                 if time.time() - last_dl_pbar_time[0] >= 2.0:
                     state["active_downloads"][vid_name] = get_progress_bar(current, total)
                     last_dl_pbar_time[0] = time.time()
@@ -1089,6 +2303,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
                 last_pbar_time = [0.0]
                 async def progress_callback(current, total):
+                    if total:
+                        state["active_up_ratios"][vid['name']] = min(1.0, max(0.0, current / total))
                     if time.time() - last_pbar_time[0] > 3:
                         state["active_uploads"][vid['name']] = get_progress_bar(current, total)
                         last_pbar_time[0] = time.time()
@@ -1140,6 +2356,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
             finally:
                 state["active_downloads"].pop(vid_name, None)
                 state["active_uploads"].pop(vid['name'], None)
+                state["active_dl_ratios"].pop(vid_name, None)
+                state["active_up_ratios"].pop(vid['name'], None)
                 if has_thumb and thumb_path and thumb_path.exists():
                     try: os.remove(thumb_path)
                     except Exception: pass
@@ -1160,6 +2378,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
             last_pbar_time = [0.0]
             async def progress_callback(current, total):
+                if total:
+                    state["active_up_ratios"][vid_name] = min(1.0, max(0.0, current / total))
                 if time.time() - last_pbar_time[0] >= 2.0:
                     state["active_uploads"][vid_name] = get_progress_bar(current, total)
                     last_pbar_time[0] = time.time()
@@ -1176,6 +2396,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                 elif status == "error_html" or not info.get("url") or not info.get("file_size"):
                     logger.warning(f"Stream resolution unavailable for {vid_name} ({info.get('error', 'no length')}). Falling back to disk pipeline...")
                     state["active_uploads"].pop(vid_name, None)
+                    state["active_up_ratios"].pop(vid_name, None)
                     await disk_pipeline_worker(vid, pos)
                     return
 
@@ -1252,6 +2473,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                 state["failed"] += 1
             finally:
                 state["active_uploads"].pop(vid_name, None)
+                state["active_up_ratios"].pop(vid_name, None)
                 if has_thumb and thumb_path and thumb_path.exists():
                     try: os.remove(thumb_path)
                     except Exception: pass
@@ -1260,14 +2482,16 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
         if ENABLE_STREAM_UPLOAD:
             # Direct RAM-buffered streaming pipeline (zero disk usage for media files)
             stream_sem = asyncio.Semaphore(STREAM_CONCURRENCY)
-            async def bounded_stream(vid):
+            async def bounded_stream(idx, vid):
                 async with stream_sem:
+                    pending_items.pop(idx, None)
                     await stream_pipeline_worker(vid)
 
-            await asyncio.gather(*[bounded_stream(v) for v in videos])
+            await asyncio.gather(*[bounded_stream(idx, v) for idx, v in enumerate(videos)])
         else:
             # Traditional disk-buffered pipeline
             upload_queue = asyncio.Queue(maxsize=3)
+            task_info["upload_queue"] = upload_queue
 
             async def download_worker(vid):
                 pos = await BAR_MANAGER.get_pos()
@@ -1276,6 +2500,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
                 last_dl_pbar_time = [0.0]
                 def dl_progress_callback(current, total):
+                    if total:
+                        state["active_dl_ratios"][vid_name] = min(1.0, max(0.0, current / total))
                     if time.time() - last_dl_pbar_time[0] >= 2.0:
                         state["active_downloads"][vid_name] = get_progress_bar(current, total)
                         last_dl_pbar_time[0] = time.time()
@@ -1295,6 +2521,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                         state["failed"] += 1
                 finally:
                     state["active_downloads"].pop(vid_name, None)
+                    state["active_dl_ratios"].pop(vid_name, None)
                     await BAR_MANAGER.release_pos(pos)
 
             async def upload_worker():
@@ -1316,6 +2543,8 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
                         last_pbar_time = [0.0]
                         async def progress_callback(current, total):
+                            if total:
+                                state["active_up_ratios"][vid['name']] = min(1.0, max(0.0, current / total))
                             if time.time() - last_pbar_time[0] > 3:
                                 state["active_uploads"][vid['name']] = get_progress_bar(current, total)
                                 last_pbar_time[0] = time.time()
@@ -1364,6 +2593,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                         state["failed"] += 1
                     finally:
                         state["active_uploads"].pop(vid['name'], None)
+                        state["active_up_ratios"].pop(vid['name'], None)
                         if has_thumb and thumb_path.exists():
                             try: os.remove(thumb_path)
                             except: pass
@@ -1375,11 +2605,12 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
             upload_tasks = [asyncio.create_task(upload_worker()) for _ in range(UPLOAD_CONCURRENCY)]
             dl_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-            async def bounded_download(vid):
+            async def bounded_download(idx, vid):
                 async with dl_sem:
+                    pending_items.pop(idx, None)
                     await download_worker(vid)
 
-            await asyncio.gather(*[bounded_download(v) for v in videos])
+            await asyncio.gather(*[bounded_download(idx, v) for idx, v in enumerate(videos)])
 
             for _ in range(len(upload_tasks)):
                 await upload_queue.put(None)
@@ -1393,48 +2624,40 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
             except (asyncio.CancelledError, Exception):
                 pass
 
-        final_lines = [
-            "<b>🏁 Task Completed!</b>",
-            f"<blockquote><b>Downloaded:</b> {state['downloaded']}/{len(videos)}",
-            f"<b>Uploaded:</b> {state['uploaded']}/{len(videos)}",
-        ]
+        final_text = (
+            f"🏁 <b>Task Completed!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📥 <b>Downloaded:</b> {state['downloaded']}/{len(videos)} videos\n"
+            f"✅ <b>Uploaded:</b> {state['uploaded']}/{len(videos)} videos"
+        )
         if state['skipped'] > 0:
-            final_lines.append(f"<b>Skipped:</b> {state['skipped']}")
+            final_text += f"\n⏩ <b>Skipped:</b> {state['skipped']}"
         if state['failed'] > 0:
-            final_lines.append(f"<b>Failed:</b> {state['failed']}")
-        final_lines[-1] += "</blockquote>"
-        final_text = "\n".join(final_lines)
+            final_text += f"\n❌ <b>Failed:</b> {state['failed']}"
+        final_text += "\n━━━━━━━━━━━━━━━━━━━━━━━━"
 
-        done_row = []
-        ch_url = _telegram_channel_url(target_channel_id, topic_id)
-        if ch_url:
-            done_row.append(Button.url("📂 View Uploads", ch_url))
-        done_row.append(Button.inline("🏠 Menu", b"main_menu"))
-        await _set_status(final_text, buttons=[done_row])
+        if status_msg is not None:
+            await status_msg.edit(final_text, parse_mode='html')
 
     except asyncio.CancelledError:
         logger.info(f"Task for {url} was cancelled.")
         if status_msg:
             try:
-                await status_msg.edit(
-                    f"<b>🛑 Task Cancelled</b>\n<blockquote><code>{_esc(_shorten_url(url, 52))}</code></blockquote>",
-                    parse_mode='html',
-                    buttons=[[Button.inline("🔄 Retry", b"resume_last"), Button.inline("🏠 Menu", b"main_menu")]],
-                    link_preview=False,
-                )
+                await status_msg.edit(f"🛑 <b>Task Cancelled.</b>\n🔗 {_esc(url)}", parse_mode='html')
             except Exception:
                 pass
     except Exception as e:
         logger.error(f"Global error in download_and_upload: {e}")
         try:
-            await _set_status(
-                f"❌ <b>Pipeline Error</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
-                buttons=[[Button.inline("🏠 Menu", b"main_menu")]],
-            )
+            await event.respond(f"❌ <b>Error:</b> {_esc(e)}", parse_mode='html')
         except Exception:
             pass
     finally:
-        RUNNING_TASKS.pop(user_id, None)
+        _RECENTLY_FINISHED_TASKS[task_id] = time.time()
+        ACTIVE_TASKS.pop(task_id, None)
+        DB_ACTIVE_TASKS.pop(task_id, None)
+        if RUNNING_TASKS.get(user_id) is current_task:
+            RUNNING_TASKS.pop(user_id, None)
         if status_task and not status_task.done():
             status_task.cancel()
         if temp_dir and temp_dir.exists():
@@ -1442,185 +2665,116 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                 shutil.rmtree(temp_dir, ignore_errors=True)
             except Exception:
                 pass
+        _pump_task_queue(finished_task_id=task_id)
 
 # ── Commands & Menu ──────────────────────────────────────────────────────────
 
-def _build_main_menu(user_id: int) -> tuple[str, list]:
-    active_count = len(RUNNING_TASKS)
-    status_badge = f"🟡 Busy ({active_count} active)" if active_count else "🟢 Ready"
-    mode_badge = "⚡ Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk"
-
-    text = (
-        "<b>⚡ Media Uploader</b>\n"
-        f"<blockquote><b>Status:</b> {status_badge}\n"
-        f"<b>Pipeline:</b> {mode_badge}  ·  <b>Channels:</b> {len(STORAGE_CHANNELS)}</blockquote>\n\n"
-        "Paste any media link in chat, or tap <b>New Download</b>."
-    )
-
-    buttons = []
-    if user_id in RUNNING_TASKS:
-        buttons.append([Button.inline("🛑 Cancel Active Task", b"cancel_task")])
-    else:
-        primary_row = [Button.inline("⬇️ New Download", b"new_download")]
-        if user_id in LAST_TASK_INFO:
-            primary_row.append(Button.inline("🔄 Resume Last", b"resume_last"))
-        buttons.append(primary_row)
-
-    secondary_row = [Button.inline("📊 Stats", b"stats_info")]
-    if len(STORAGE_CHANNELS) == 1:
-        ch_url = _telegram_channel_url(STORAGE_CHANNEL_ID)
-        if ch_url:
-            secondary_row.append(Button.url("📂 Storage", ch_url))
-    secondary_row.append(Button.inline("❓ Help", b"help"))
-    buttons.append(secondary_row)
-    return text, buttons
-
-
-async def _build_stats_view() -> tuple[str, list]:
-    active_count = len(RUNNING_TASKS)
-    temp_size_mb = _get_temp_cache_mb()
-    total_idx = await _get_supabase_media_count()
-    mode_label = "⚡ RAM Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk Queue"
-    ch_display = ", ".join(str(c) for c in STORAGE_CHANNELS) if STORAGE_CHANNELS else "Not set"
-    ai_status = "⚡ Active" if MISTRAL_API_KEY else "⚪ Off"
-    sb_status = f"🟢 {total_idx} indexed" if supabase_client else "⚪ Off"
-
-    text = (
-        "<b>📊 System & Storage</b>\n"
-        f"<blockquote><b>Active Tasks:</b> <code>{active_count}</code>\n"
-        f"<b>Pipeline:</b> {mode_label}\n"
-        f"<b>Temp Cache:</b> <code>{temp_size_mb} MB</code>\n"
-        f"<b>Channels:</b> <code>{_esc(ch_display)}</code>\n"
-        f"<b>Mistral AI:</b> {ai_status}  ·  <b>Supabase:</b> {sb_status}</blockquote>"
-    )
-
-    buttons = [[
-        Button.inline("🔄 Refresh", b"stats_info"),
-        Button.inline("🧹 Clear Cache", b"clear_temp"),
-    ]]
-    ch_buttons = []
-    for idx, cid in enumerate(STORAGE_CHANNELS):
-        ch_url = _telegram_channel_url(cid)
-        if ch_url:
-            label = f"📂 Channel {idx + 1}" if len(STORAGE_CHANNELS) > 1 else "📂 Open Storage"
-            ch_buttons.append(Button.url(label, ch_url))
-    for i in range(0, len(ch_buttons), 2):
-        buttons.append(ch_buttons[i:i + 2])
-    buttons.append([Button.inline("‹ Back", b"main_menu")])
-    return text, buttons
-
-
-def _build_help_view() -> tuple[str, list]:
-    text = (
-        "<b>❓ Quick Guide</b>\n\n"
-        "<blockquote><b>1.</b> Paste any video, album, or creator URL in chat.\n"
-        "<b>2.</b> Pick <b>Browse &amp; Select</b>, <b>Download All</b>, or a <b>Page Range</b>.\n"
-        "<b>3.</b> Choose a destination channel or forum topic.</blockquote>\n\n"
-        "<b>Commands</b>\n"
-        "• <code>/start</code> — Main menu\n"
-        "• <code>/download &lt;url&gt; [pages]</code> — Quick download\n"
-        "• <code>/crawl &lt;url&gt; [pages]</code> — Browse &amp; pick files\n"
-        "• <code>/topics</code> — Manage forum topics\n"
-        "• <code>/stats</code> — System &amp; cache status\n"
-        "• <code>/id</code> — Chat, topic &amp; user IDs\n"
-        "• <code>/cancel</code> — Cancel active task or prompt"
-    )
-    buttons = [[
-        Button.inline("⬇️ New Download", b"new_download"),
-        Button.inline("‹ Back", b"main_menu"),
-    ]]
-    return text, buttons
-
-
-async def prompt_url_options(event, user_id: int, url: str):
-    """Render unified options for a pasted or entered media URL."""
-    domain, service, cur_id, post_id = parse_media_url(url)
-    if not domain:
-        await _render_or_edit(
-            event,
-            "❌ <b>Unsupported URL</b>\nSend a valid link starting with <code>http://</code> or <code>https://</code>.",
-            buttons=[[Button.inline("‹ Back", b"main_menu")]],
-        )
-        return
-
-    service_label = _esc((service or "media").capitalize())
-    if post_id:
-        USER_STATES[user_id] = {
-            'url': url,
-            'range': None,
-            'dest': STORAGE_CHANNEL_ID,
-        }
-        dest_name = await get_chat_title_cached(STORAGE_CHANNEL_ID) if STORAGE_CHANNEL_ID else "Not configured"
-        text = (
-            "<b>🎬 Media Ready</b>\n"
-            f"<blockquote><b>Source:</b> {service_label}\n"
-            f"<b>Target:</b> <code>{_esc(_shorten_url(str(cur_id), 38))}</code>\n"
-            f"<b>Destination:</b> {_esc(dest_name)}</blockquote>"
-        )
-        if STORAGE_CHANNEL_ID:
-            buttons = [
-                [Button.inline("⚡ Download Now", b"quick_download_confirm")],
-                [
-                    Button.inline("📍 Destination", b"quick_choose_dest"),
-                    Button.inline("✕ Cancel", b"cancel_flow"),
-                ],
-            ]
-        else:
-            buttons = [[
-                Button.inline("📍 Choose Destination", b"quick_choose_dest"),
-                Button.inline("✕ Cancel", b"cancel_flow"),
-            ]]
-        await _render_or_edit(event, text, buttons=buttons)
-    else:
-        USER_STATES[user_id] = {'url': url, 'state': 'WAITING_RANGE'}
-        text = (
-            f"<b>📁 {service_label} Collection</b>\n"
-            f"<blockquote><code>{_esc(_shorten_url(url, 48))}</code></blockquote>\n\n"
-            "Choose how to fetch items:"
-        )
-        buttons = [
-            [
-                Button.inline("📋 Browse & Select", b"crawl_album"),
-                Button.inline("⬇️ Download All", b"range_all"),
-            ],
-            [
-                Button.inline("🔢 Page Range", b"range_custom"),
-                Button.inline("✕ Cancel", b"cancel_flow"),
-            ],
-        ]
-        await _render_or_edit(event, text, buttons=buttons)
-
-
-@client.on(events.NewMessage(pattern=r"^/start(?:@\S+)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/start(?:@\S+)?$"))
 async def start_handler(event):
     if not await check_admin_or_notify(event):
         return
-    USER_STATES.pop(event.sender_id, None)
-    text, buttons = _build_main_menu(event.sender_id)
-    await _render_or_edit(event, text, buttons=buttons)
+
+    await _refresh_queue_from_db()
+    task_lines, active_count, total_left, total_queued = _build_active_tasks_block()
+    queued_job_lines = _build_queued_tasks_block(limit=3)
+    total_idx = await _get_supabase_media_count()
+    topics_count = sum(len(v) for v in load_forum_topics().values() if isinstance(v, dict))
+    mode_label = "⚡ RAM Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk Queue"
+    if active_count and TASK_QUEUE:
+        status_line = f"🟡 Busy ({active_count} running · {len(TASK_QUEUE)} queued)"
+    elif active_count:
+        status_line = f"🟡 Busy ({active_count} active)"
+    else:
+        status_line = "🟢 Online & MTProto Ready"
+    temp_size_mb = 0
+    if os.path.exists(DOWNLOAD_DIR):
+        try:
+            total_b = sum(f.stat().st_size for f in Path(DOWNLOAD_DIR).glob('**/*') if f.is_file())
+            temp_size_mb = round(total_b / (1024 * 1024), 1)
+        except Exception:
+            pass
+
+    lines = [
+        "✨ <b>Ultimate Media Downloader &amp; Archiver</b> ✨",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        "📊 <b>Live Status &amp; Key Info:</b>",
+        f"• <b>Status:</b> {status_line}",
+        f"• <b>Videos Uploaded:</b> <code>{total_idx}</code>",
+        f"• <b>Active Tasks:</b> <code>{active_count}</code>  ·  <b>Left:</b> <code>{total_left}</code>  ·  <b>Upcoming Queue:</b> <code>{len(TASK_QUEUE)}</code>",
+        f"• <b>Pipeline:</b> {mode_label} (<code>{MTPROTO_CONNECTIONS}</code> MTProto conns)",
+        f"• <b>Storage Channels:</b> <code>{', '.join(str(c) for c in STORAGE_CHANNELS) or 'Not set'}</code>",
+        f"• <b>Saved Topics:</b> <code>{topics_count}</code>",
+        f"• <b>Temp Cache:</b> <code>{temp_size_mb} MB</code>",
+        f"• <b>Supabase Auto-Index:</b> {'🟢 Enabled' if supabase_client else '⚪ Disabled'}",
+        f"• <b>Mistral AI:</b> {'⚡ Active' if MISTRAL_API_KEY else '⚪ Disabled'}",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if task_lines:
+        lines.append("🚀 <b>Current Running Task(s):</b>")
+        lines.extend(task_lines)
+    else:
+        lines.append("<i>No active uploads right now.</i>")
+    if queued_job_lines:
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+        lines.append(f"🕒 <b>Upcoming Download Queue ({len(TASK_QUEUE)}):</b>")
+        lines.extend(queued_job_lines)
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        "",
+        "🚀 <b>Quick Start:</b>",
+        "Simply <b>paste any URL directly into this chat</b>, or click <b>New Download</b> below.",
+    ])
+    text = "\n".join(lines)
+
+    buttons = [
+        [Button.inline("🚀 New Download", b"new_download")],
+    ]
+
+    # Add Resume button if exists
+    if event.sender_id in LAST_TASK_INFO:
+        buttons.append([Button.inline("⏯ Resume Last Task", b"resume_last")])
+
+    buttons.append([
+        Button.inline("📊 Storage Stats", b"stats_info"),
+        Button.inline(f"📋 Queue ({len(TASK_QUEUE)})", b"queue_view:0"),
+    ])
+    buttons.append([
+        Button.inline("🧹 Clear Temp", b"clear_temp"),
+        Button.inline("🔄 Refresh", b"main_menu"),
+        Button.inline("❓ Help Guide", b"help"),
+    ])
+
+    # Safe storage channel buttons
+    for idx, cid in enumerate(STORAGE_CHANNELS):
+        if cid and str(cid).startswith("-100"):
+            clean_id = str(abs(cid))[3:]
+            label = f"📂 Storage Channel {idx+1}" if len(STORAGE_CHANNELS) > 1 else "📂 View Storage Channel"
+            buttons.append([Button.url(label, f"https://t.me/c/{clean_id}")])
+
+    await event.respond(text, parse_mode='html', buttons=buttons)
 
 
 async def show_topic_options(event, user_id, dest_id):
     USER_STATES[user_id]['dest'] = dest_id
-    USER_STATES[user_id]['state'] = 'WAITING_TOPIC'
-    chat_name = await get_chat_title_cached(dest_id)
     text = (
-        "<b>🧵 Select Forum Topic</b>\n"
-        f"<blockquote><b>Group:</b> {_esc(chat_name)} (<code>{dest_id}</code>)</blockquote>\n\n"
-        "Where should uploads be posted?"
+        "🧵 <b>Forum Topic Selection</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📍 <b>Destination Group:</b> <code>{dest_id}</code>\n\n"
+        "Where should the files be uploaded?\n"
+        "• <b>➕ Create New Topic:</b> Start a new topic (bot creates it in group)\n"
+        "• <b>📑 Choose Existing Topic:</b> Pick from active topics in this group\n"
+        "• <b>💬 General Chat:</b> Upload without a specific topic"
     )
     buttons = [
-        [
-            Button.inline("➕ New Topic", b"topic_create"),
-            Button.inline("📑 Existing", b"topic_existing_0"),
-        ],
-        [Button.inline("💬 General Chat", b"topic_general")],
-        [
-            Button.inline("‹ Back", b"quick_choose_dest"),
-            Button.inline("✕ Cancel", b"cancel_flow"),
-        ],
+        [Button.inline("➕ Create New Topic", b"topic_create")],
+        [Button.inline("📑 Choose Existing Topic", b"topic_existing_0")],
+        [Button.inline("💬 General / Main Chat", b"topic_general")],
+        [Button.inline("❌ Cancel", b"cancel_flow")]
     ]
-    await _render_or_edit(event, text, buttons=buttons)
+    try:
+        await event.edit(text, parse_mode='html', buttons=buttons)
+    except Exception:
+        await event.respond(text, parse_mode='html', buttons=buttons)
 
 
 async def handle_dest_selected(event, user_id, dest_id):
@@ -1633,45 +2787,6 @@ async def handle_dest_selected(event, user_id, dest_id):
         await start_confirmed_download(event, user_id)
 
 
-async def _render_topics_list_view(dest_id: int) -> tuple[str, list]:
-    topics = await get_forum_topics_list(dest_id, limit=30)
-    chat_name = await get_chat_title_cached(dest_id)
-    if not topics:
-        text = (
-            "<b>📑 Forum Topics</b>\n"
-            f"<blockquote><b>Group:</b> {_esc(chat_name)} (<code>{dest_id}</code>)\n"
-            "No topics saved yet.</blockquote>\n\n"
-            "Create a new topic or register an existing topic ID."
-        )
-    else:
-        lines = [
-            f"<b>📑 Forum Topics</b>  ·  {_esc(chat_name)}",
-            f"<blockquote><b>Group ID:</b> <code>{dest_id}</code>  ·  <b>Count:</b> {len(topics)}</blockquote>",
-            "",
-        ]
-        for t in topics:
-            link = _telegram_channel_url(dest_id, t['id'])
-            badge = "🔒" if t.get('closed') else "🟢"
-            title_html = _esc(t['title'])
-            if link:
-                lines.append(f"{badge} <a href=\"{link}\"><b>{title_html}</b></a> · <code>{t['id']}</code>")
-            else:
-                lines.append(f"{badge} <b>{title_html}</b> · <code>{t['id']}</code>")
-        text = "\n".join(lines)
-
-    buttons = [
-        [
-            Button.inline("➕ New Topic", f"topics_new:{dest_id}".encode()),
-            Button.inline("📌 Add ID", f"topics_add:{dest_id}".encode()),
-        ],
-        [
-            Button.inline("🔄 Refresh", f"topics_refresh:{dest_id}".encode()),
-            Button.inline("🏠 Menu", b"main_menu"),
-        ],
-    ]
-    return text, buttons
-
-
 @client.on(events.CallbackQuery())
 async def callback_handler(event):
     if not is_admin(event.sender_id):
@@ -1682,114 +2797,241 @@ async def callback_handler(event):
     user_id = event.sender_id
 
     if data == "new_download":
-        if user_id in RUNNING_TASKS:
-            await event.answer("⚠️ A task is already running. Cancel it first.", alert=True)
-            return
-
         USER_STATES[user_id] = {'state': 'WAITING_URL'}
-        await _render_or_edit(
-            event,
-            "<b>⬇️ New Download</b>\n\n"
-            "Send any video, album, or creator URL.\n"
-            "<blockquote>Supports web pages, galleries, series, and direct <code>.mp4</code>/<code>.m3u8</code> links.</blockquote>",
-            buttons=[[Button.inline("‹ Back", b"main_menu")]],
+        await event.respond(
+            "🔗 <b>Step 1: From Where?</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Please send the XMoviesForYou, UXSeries, HDMaal, Viralchut, Coomer, or Bunkr URL you want to scrape.\n\n"
+            "💡 <i>Examples:</i>\n"
+            "• <code>https://xmoviesforyou.com/page/7</code>\n"
+            "• <code>https://xmoviesforyou.com/devilsfilm-serena-sterling-deepthroat-diagnosis</code>\n"
+            "• <code>https://uxseries.co/actress/bharti-jha/</code>\n"
+            "• <code>https://hdmaal.movie/model/bharti-jha/</code>\n"
+            "• <code>https://hdmaal.movie/jaan-bujh-kar-s2-episode-5/</code>\n"
+            "• <code>https://uxseries.co/series/shatir/</code>\n"
+            "• <code>https://viralchut.com/video-slug/</code>\n"
+            "• <code>https://bunkr.cr/a/album_id</code>\n"
+            "• <code>https://coomer.st/onlyfans/user/example</code>",
+            parse_mode='html',
+            buttons=[Button.inline("❌ Cancel", b"cancel_flow")]
         )
         await event.answer()
 
     elif data == "cancel_flow":
         USER_STATES.pop(user_id, None)
-        await _render_or_edit(
-            event,
-            "<b>✕ Cancelled</b>",
-            buttons=[[
-                Button.inline("⬇️ New Download", b"new_download"),
-                Button.inline("🏠 Menu", b"main_menu"),
-            ]],
-        )
+        await event.edit("❌ <b>Process Cancelled.</b>", parse_mode='html')
         await event.answer("Cancelled", alert=False)
 
     elif data == "clear_temp":
-        if RUNNING_TASKS:
+        if _get_live_active_tasks():
             await event.answer("⚠️ Active tasks are running. Cancel them first.", alert=True)
             return
-        cleared = False
         if os.path.exists(DOWNLOAD_DIR):
             shutil.rmtree(DOWNLOAD_DIR)
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-            cleared = True
-        text, buttons = await _build_stats_view()
-        await _render_or_edit(event, text, buttons=buttons)
-        await event.answer("🧹 Temp cache cleared!" if cleared else "Cache is already empty.", alert=False)
+            await event.answer("🧹 Temporary files cleared!", alert=True)
+        else:
+            await event.answer("Temp folder is already empty.")
 
     elif data == "stats_info":
-        text, buttons = await _build_stats_view()
-        await _render_or_edit(event, text, buttons=buttons)
+        stat_text, buttons = await _build_status_view(
+            header="📊 <b>Uploader & Storage Overview</b>",
+            refresh_data=b"stats_info",
+        )
+        await event.respond(stat_text, parse_mode='html', buttons=buttons)
         await event.answer()
+
+    elif data == "status_refresh":
+        status_text, buttons = await _build_status_view()
+        await _edit_callback_msg(event, status_text, buttons=buttons)
+        await event.answer("Refreshed")
 
     elif data == "main_menu":
         USER_STATES.pop(user_id, None)
-        text, buttons = _build_main_menu(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
+        await start_handler(event)
         await event.answer()
 
     elif data == "help":
-        text, buttons = _build_help_view()
-        await _render_or_edit(event, text, buttons=buttons)
+        help_text = (
+            "📖 <b>Premium Help Guide</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>Commands:</b>\n"
+            "• /start - 🚀 Open main menu\n"
+            "• /download [url] - 📥 Quick download\n"
+            "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
+            "• /bunkr [url] - ⚡ Quick Bunkr scraper\n"
+            "• /help - ❓ Show this guide\n\n"
+            "<b>Interactive Flow:</b>\n"
+            "1. Click 'New Download' or paste link\n"
+            "2. Select 'Browse & Select Files' to pick items\n"
+            "3. Choose destination channel\n"
+            "4. Monitor real-time upload progress bars!"
+        )
+        await event.respond(help_text, parse_mode='html')
         await event.answer()
 
     elif data == "cancel_task":
-        if user_id in RUNNING_TASKS:
-            RUNNING_TASKS[user_id].cancel()
-            await event.answer("🛑 Cancelling task…", alert=False)
+        live = _get_live_active_tasks()
+        target = RUNNING_TASKS.get(user_id)
+        if not target or target.done():
+            target = live[0]["task"] if live else None
+        if target and not target.done():
+            target.cancel()
+            await event.answer("🛑 Cancelling running task...", alert=False)
         else:
             await event.answer("ℹ️ No active task to cancel.")
 
-    elif data == "resume_last":
-        if user_id in RUNNING_TASKS:
-            await event.answer("⚠️ A task is already running. Cancel it first.", alert=True)
-            return
+    elif data.startswith("cancel_active:"):
+        tid = data.split(":", 1)[1]
+        info = ACTIVE_TASKS.get(tid)
+        task = info.get("task") if info else None
+        if task and not task.done():
+            task.cancel()
+            await event.answer("🛑 Cancelling running task...", alert=False)
+        elif tid in DB_ACTIVE_TASKS:
+            DB_ACTIVE_TASKS.pop(tid, None)
+            _RECENTLY_FINISHED_TASKS[tid] = time.time()
+            await _delete_task_from_db(tid)
+            await event.answer("🛑 Cleared database task entry.", alert=False)
+        else:
+            await event.answer("ℹ️ Task already finished or cancelled.")
 
+    elif data == "resume_last":
         info = LAST_TASK_INFO.get(user_id)
         if info:
-            await event.answer("🔄 Resuming last task…")
-            msg = await _render_or_edit(
-                event,
-                f"<b>🔄 Resuming Task</b>\n<blockquote><code>{_esc(_shorten_url(info['url'], 48))}</code></blockquote>",
-                buttons=[[Button.inline("🛑 Cancel Task", b"cancel_task")]],
-            )
-            asyncio.create_task(download_and_upload(
+            is_queued, pos, job = await enqueue_download_task(
                 event,
                 info['url'],
                 info['range'],
                 info['dest'],
                 selected_videos=info.get('selected_videos'),
                 topic_id=info.get('topic_id'),
-                status_msg=msg,
-            ))
+            )
+            if is_queued:
+                await event.answer(f"🕒 Queued at #{pos}")
+                q_text, q_btns = _format_queued_reply(job, pos)
+                await event.respond(q_text, parse_mode='html', buttons=q_btns)
+            else:
+                await event.answer("⏯ Resuming last task...")
+                await event.respond(f"⏯ <b>Resuming Last Task...</b>\n🔗 Source: {_esc(info['url'])}", parse_mode='html')
         else:
-            await event.answer("❌ No previous task found.", alert=True)
+            await event.answer("❌ No previous task found.")
 
-    elif data == "back_to_mode":
-        if user_id not in USER_STATES or 'url' not in USER_STATES[user_id]:
-            await event.answer("ℹ️ Session expired. Send the link again.", alert=True)
-            return
-        url = USER_STATES[user_id]['url']
-        await prompt_url_options(event, user_id, url)
+    elif data.startswith("queue_view:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            page = 0
+        await _refresh_queue_from_db()
+        text, buttons = _build_queue_view(page)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer()
 
-    elif data == "back_from_dest":
-        if user_id not in USER_STATES or 'url' not in USER_STATES[user_id]:
-            await event.answer("ℹ️ Session expired. Send the link again.", alert=True)
+    elif data.startswith("q_item:"):
+        qid = data.split(":", 1)[1]
+        await _refresh_queue_from_db()
+        text, buttons = _build_queue_item_view(qid)
+        if text is None:
+            await event.answer("⚠️ Queued task already started or removed.", alert=True)
+            q_text, q_btns = _build_queue_view(0)
+            await _edit_callback_msg(event, q_text, buttons=q_btns)
             return
-        state = USER_STATES[user_id]
-        if 'videos' in state:
-            state.pop('selected_videos', None)
-            state['state'] = 'BROWSING'
-            text, buttons = render_album_browser(user_id)
-            await _render_or_edit(event, text, buttons=buttons)
-        else:
-            await prompt_url_options(event, user_id, state['url'])
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer()
+
+    elif data.startswith(("q_up:", "q_down:", "q_top:")):
+        op, qid = data.split(":", 1)
+        await _refresh_queue_from_db()
+        idx, job = _find_queued_job(qid)
+        if job is None:
+            await event.answer("⚠️ Queued task already started or removed.", alert=True)
+            q_text, q_btns = _build_queue_view(0)
+            await _edit_callback_msg(event, q_text, buttons=q_btns)
+            return
+        if op == "q_up":
+            if idx > 0:
+                TASK_QUEUE[idx - 1], TASK_QUEUE[idx] = TASK_QUEUE[idx], TASK_QUEUE[idx - 1]
+                msg = f"⬆️ Moved to #{idx}"
+            else:
+                msg = "Already first in queue"
+        elif op == "q_down":
+            if idx < len(TASK_QUEUE) - 1:
+                TASK_QUEUE[idx], TASK_QUEUE[idx + 1] = TASK_QUEUE[idx + 1], TASK_QUEUE[idx]
+                msg = f"⬇️ Moved to #{idx + 2}"
+            else:
+                msg = "Already last in queue"
+        else:
+            if idx > 0:
+                TASK_QUEUE.insert(0, TASK_QUEUE.pop(idx))
+                msg = "⏫ Moved to front (#1 next)"
+            else:
+                msg = "Already #1 next in queue"
+        await _sync_queue_order_to_db()
+        text, buttons = _build_queue_item_view(qid)
+        await _edit_callback_msg(event, text, buttons=buttons)
+        await event.answer(msg)
+
+    elif data.startswith("q_range:"):
+        qid = data.split(":", 1)[1]
+        await _refresh_queue_from_db()
+        idx, job = _find_queued_job(qid)
+        if job is None:
+            await event.answer("⚠️ Queued task already started or removed.", alert=True)
+            return
+        USER_STATES[user_id] = {'state': 'WAITING_QUEUE_RANGE', 'queue_id': qid}
+        await event.respond(
+            f"📄 <b>Edit Page Range for Queued Task #{idx + 1}</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Current: {_format_job_items(job)}\n"
+            "Send a new page range (e.g. <code>1-3</code> or <code>5</code>) or type <code>all</code>.",
+            parse_mode='html',
+            buttons=[Button.inline("❌ Cancel", b"cancel_flow")]
+        )
+        await event.answer()
+
+    elif data.startswith("q_url:"):
+        qid = data.split(":", 1)[1]
+        await _refresh_queue_from_db()
+        idx, job = _find_queued_job(qid)
+        if job is None:
+            await event.answer("⚠️ Queued task already started or removed.", alert=True)
+            return
+        USER_STATES[user_id] = {'state': 'WAITING_QUEUE_URL', 'queue_id': qid}
+        await event.respond(
+            f"🔗 <b>Edit URL for Queued Task #{idx + 1}</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Current: <code>{_esc(job.get('url', ''))}</code>\n"
+            "Send the updated URL to replace it.",
+            parse_mode='html',
+            buttons=[Button.inline("❌ Cancel", b"cancel_flow")]
+        )
+        await event.answer()
+
+    elif data.startswith("q_del:"):
+        qid = data.split(":", 1)[1]
+        await _refresh_queue_from_db()
+        idx, job = _find_queued_job(qid)
+        if job is None:
+            await event.answer("⚠️ Queued task already started or removed.", alert=True)
+        else:
+            _RECENTLY_FINISHED_TASKS[qid] = time.time()
+            TASK_QUEUE.pop(idx)
+            await _delete_task_from_db(qid)
+            await _sync_queue_order_to_db()
+            await event.answer("🗑️ Removed from queue")
+        q_text, q_btns = _build_queue_view(0)
+        await _edit_callback_msg(event, q_text, buttons=q_btns)
+
+    elif data == "q_clear":
+        for j in TASK_QUEUE:
+            if j.get("queue_id"):
+                _RECENTLY_FINISHED_TASKS[j["queue_id"]] = time.time()
+        cleared = len(TASK_QUEUE)
+        TASK_QUEUE.clear()
+        await _clear_queued_jobs_in_db()
+        await event.answer(f"🧹 Cleared {cleared} queued task(s)")
+        q_text, q_btns = _build_queue_view(0)
+        await _edit_callback_msg(event, q_text, buttons=q_btns)
 
     elif data == "sel_all_items":
         if user_id not in USER_STATES or 'videos' not in USER_STATES[user_id]:
@@ -1798,43 +3040,27 @@ async def callback_handler(event):
         videos = USER_STATES[user_id]['videos']
         USER_STATES[user_id]['selected'] = set(range(len(videos)))
         text, buttons = render_album_browser(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
-        await event.answer(f"Selected all {len(videos)} items", alert=False)
+        await event.edit(text, parse_mode='html', buttons=buttons)
+        await event.answer(f"✅ Selected all {len(videos)} files!", alert=False)
 
     elif data == "crawl_album":
         if user_id not in USER_STATES:
             await event.answer("ℹ️ Session expired. Please send the link again.", alert=True)
             return
 
-        if user_id in RUNNING_TASKS:
-            await event.answer("⚠️ A task is already running. Cancel it first.", alert=True)
-            return
-
         url = USER_STATES[user_id].get('url', '')
-        await _render_or_edit(
-            event,
-            f"<b>⏳ Scanning Source</b>\n<blockquote><code>{_esc(_shorten_url(url, 48))}</code></blockquote>",
-            buttons=[[Button.inline("✕ Cancel", b"cancel_flow")]],
-        )
+        await event.edit("⏳ <b>Crawling Album Files...</b>\nScanning source and extracting file list, please wait...", parse_mode='html')
 
         try:
             domain, service, cur_id, post_id = parse_media_url(url)
             posts = await fetch_all_posts(domain, service, cur_id, page_range=None, post_id=post_id)
             if not posts:
-                await _render_or_edit(
-                    event,
-                    "❌ <b>No items found at this URL.</b>",
-                    buttons=[[Button.inline("‹ Back", b"back_to_mode"), Button.inline("✕ Cancel", b"cancel_flow")]],
-                )
+                await event.edit("❌ <b>No posts or items found in this album.</b>", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
                 return
 
             videos = extract_video_urls(domain, posts)
             if not videos:
-                await _render_or_edit(
-                    event,
-                    "⚠️ <b>No downloadable videos found.</b>",
-                    buttons=[[Button.inline("‹ Back", b"back_to_mode"), Button.inline("✕ Cancel", b"cancel_flow")]],
-                )
+                await event.edit("⚠️ <b>No downloadable videos found in this album.</b>", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
                 return
 
             USER_STATES[user_id]['videos'] = videos
@@ -1842,15 +3068,11 @@ async def callback_handler(event):
             USER_STATES[user_id]['browser_page'] = 0
 
             text, buttons = render_album_browser(user_id)
-            await _render_or_edit(event, text, buttons=buttons)
+            await event.edit(text, parse_mode='html', buttons=buttons)
             await event.answer()
         except Exception as e:
             logger.error(f"Error crawling album: {e}")
-            await _render_or_edit(
-                event,
-                f"❌ <b>Scan Error</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
-                buttons=[[Button.inline("‹ Back", b"back_to_mode"), Button.inline("✕ Cancel", b"cancel_flow")]],
-            )
+            await event.edit(f"❌ <b>Error crawling album:</b> {_esc(e)}", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
 
     elif data.startswith("sel_tog:"):
         if user_id not in USER_STATES or 'videos' not in USER_STATES[user_id]:
@@ -1871,7 +3093,7 @@ async def callback_handler(event):
         else:
             selected.add(idx)
         text, buttons = render_album_browser(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
+        await event.edit(text, parse_mode='html', buttons=buttons)
         await event.answer()
 
     elif data.startswith("sel_pg:"):
@@ -1885,7 +3107,7 @@ async def callback_handler(event):
             return
         USER_STATES[user_id]['browser_page'] = pg
         text, buttons = render_album_browser(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
+        await event.edit(text, parse_mode='html', buttons=buttons)
         await event.answer()
 
     elif data.startswith("sel_all_pg:"):
@@ -1905,8 +3127,8 @@ async def callback_handler(event):
         for i in range(start, end):
             selected.add(i)
         text, buttons = render_album_browser(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
-        await event.answer(f"Selected {max(0, end - start)} items")
+        await event.edit(text, parse_mode='html', buttons=buttons)
+        await event.answer(f"Selected {max(0, end - start)} items.")
 
     elif data == "sel_clear":
         if user_id not in USER_STATES or 'videos' not in USER_STATES[user_id]:
@@ -1914,8 +3136,8 @@ async def callback_handler(event):
             return
         USER_STATES[user_id]['selected'] = set()
         text, buttons = render_album_browser(user_id)
-        await _render_or_edit(event, text, buttons=buttons)
-        await event.answer("Selection cleared")
+        await event.edit(text, parse_mode='html', buttons=buttons)
+        await event.answer("Selection cleared.")
 
     elif data == "sel_confirm":
         if user_id not in USER_STATES or 'videos' not in USER_STATES[user_id]:
@@ -1923,7 +3145,7 @@ async def callback_handler(event):
             return
         selected = USER_STATES[user_id].get('selected', set())
         if not selected:
-            await event.answer("⚠️ Select at least one file first.", alert=True)
+            await event.answer("⚠️ Please select at least one file first.", alert=True)
             return
         videos = USER_STATES[user_id]['videos']
         chosen = [videos[i] for i in sorted(selected) if 0 <= i < len(videos)]
@@ -1947,23 +3169,21 @@ async def callback_handler(event):
     elif data == "quick_download_confirm":
         if user_id in USER_STATES:
             await handle_dest_selected(event, user_id, STORAGE_CHANNEL_ID)
-            await event.answer()
         else:
-            await event.answer("Session expired. Paste the link again.", alert=True)
+            await event.answer("Session expired, please paste the link again.", alert=True)
 
     elif data == "quick_choose_dest":
         if user_id in USER_STATES:
             await ask_destination(event, user_id)
             await event.answer()
         else:
-            await event.answer("Session expired. Paste the link again.", alert=True)
+            await event.answer("Session expired, please paste the link again.", alert=True)
 
     elif data == "quick_dest_topic":
         if user_id in USER_STATES:
             await show_topic_options(event, user_id, STORAGE_CHANNEL_ID)
-            await event.answer()
         else:
-            await event.answer("Session expired. Paste the link again.", alert=True)
+            await event.answer("Session expired, please paste the link again.", alert=True)
 
     elif data.startswith("dest_pick:"):
         if user_id not in USER_STATES:
@@ -2001,11 +3221,7 @@ async def callback_handler(event):
 
         elif data == "range_custom":
             USER_STATES[user_id]['state'] = 'WAITING_RANGE_INPUT'
-            await _render_or_edit(
-                event,
-                "<b>🔢 Page Range</b>\n\nSend a page number or range, e.g. <code>1-3</code> or <code>2</code>.",
-                buttons=[[Button.inline("‹ Back", b"back_to_mode"), Button.inline("✕ Cancel", b"cancel_flow")]],
-            )
+            await event.respond("🔢 Please send the page range (e.g., <code>1-3</code> or <code>1</code>).", parse_mode='html', buttons=[Button.inline("❌ Cancel", b"cancel_flow")])
             await event.answer()
 
         elif data == "dest_default":
@@ -2018,33 +3234,28 @@ async def callback_handler(event):
 
         elif data == "dest_custom":
             USER_STATES[user_id]['state'] = 'WAITING_DEST_INPUT'
-            await _render_or_edit(
-                event,
-                "<b>🆔 Custom Destination</b>\n\n"
-                "Send the numeric Channel or Group ID (e.g. <code>-1001234567890</code>).\n"
-                "<i>Tip: Run <code>/id</code> inside any chat to get its ID.</i>",
-                buttons=[[Button.inline("‹ Back", b"quick_choose_dest"), Button.inline("✕ Cancel", b"cancel_flow")]],
-            )
+            await event.respond("🆔 Please send the numeric Channel ID (e.g., <code>-100123456789</code>).", parse_mode='html', buttons=[Button.inline("❌ Cancel", b"cancel_flow")])
             await event.answer()
 
     elif data == "topic_create":
         if user_id not in USER_STATES:
             await event.answer("Session expired. Please start again.", alert=True)
             return
-        dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
         USER_STATES[user_id]['state'] = 'WAITING_TOPIC_TITLE'
-        await _render_or_edit(
-            event,
-            "<b>➕ New Forum Topic</b>\n\nSend the title for the new topic.",
-            buttons=[[Button.inline("‹ Back", f"dest_topic_pick:{dest_id}".encode()), Button.inline("✕ Cancel", b"cancel_flow")]],
+        prompt_text = (
+            "✏️ <b>Enter New Topic Title:</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Please send the title/name for the new forum topic in your group.\n\n"
+            "💡 <i>Example:</i> <code>Serena Sterling Collection</code> or <code>Bunkr - Vacation</code>\n"
+            "The bot will create the topic in your group and upload into it."
         )
+        await event.respond(prompt_text, parse_mode='html', buttons=[[Button.inline("❌ Cancel", b"cancel_flow")]])
         await event.answer()
 
     elif data.startswith("topic_existing"):
         if user_id not in USER_STATES:
             await event.answer("Session expired. Please start again.", alert=True)
             return
-        USER_STATES[user_id]['state'] = 'WAITING_TOPIC'
         dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
         page_num = 0
         try:
@@ -2056,55 +3267,57 @@ async def callback_handler(event):
 
         topics = await get_forum_topics_list(dest_id, limit=50)
         if not topics:
-            await _render_or_edit(
-                event,
-                "<b>⚠️ No Saved Topics</b>\n"
-                f"<blockquote>Group: <code>{dest_id}</code></blockquote>\n\n"
-                "Create a new topic or enter an existing topic ID.",
+            await event.edit(
+                "⚠️ <b>No Topics Found in this Group</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"No saved topics yet for group <code>{dest_id}</code>.\n\n"
+                "• Tap <b>➕ Create New Topic</b> to have the bot create one.\n"
+                "• Tap <b>🔢 Enter Topic ID</b> to enter an existing topic ID.\n"
+                "• Or run <code>/addtopic &lt;id&gt; &lt;name&gt;</code>.",
+                parse_mode='html',
                 buttons=[
-                    [Button.inline("➕ New Topic", b"topic_create"), Button.inline("🔢 Topic ID", b"topic_manual")],
-                    [Button.inline("💬 General Chat", b"topic_general")],
-                    [Button.inline("‹ Back", f"dest_topic_pick:{dest_id}".encode()), Button.inline("✕ Cancel", b"cancel_flow")],
-                ],
+                    [Button.inline("➕ Create New Topic", b"topic_create")],
+                    [Button.inline("🔢 Enter Topic ID Manually", b"topic_manual")],
+                    [Button.inline("💬 General / Main Chat", b"topic_general")],
+                    [Button.inline("🔙 Back", f"dest_topic_pick:{dest_id}".encode())]
+                ]
             )
             await event.answer()
             return
 
-        page_size = 6
-        total_pages = max(1, (len(topics) + page_size - 1) // page_size)
-        page_num = min(page_num, total_pages - 1)
+        page_size = 5
         start_idx = page_num * page_size
         end_idx = min(len(topics), start_idx + page_size)
         cur_topics = topics[start_idx:end_idx]
 
         buttons = []
         for t in cur_topics:
-            title_disp = (t['title'][:26] + "…") if len(t['title']) > 26 else t['title']
+            title_disp = (t['title'][:22] + "...") if len(t['title']) > 22 else t['title']
             buttons.append([Button.inline(f"📑 {title_disp}", f"top_pick:{t['id']}".encode())])
 
-        if total_pages > 1:
-            nav_row = []
-            if page_num > 0:
-                nav_row.append(Button.inline("◀️ Prev", f"topic_existing_{page_num - 1}".encode()))
-            nav_row.append(Button.inline(f"📄 {page_num + 1}/{total_pages}", b"noop"))
-            if page_num < total_pages - 1:
-                nav_row.append(Button.inline("Next ▶️", f"topic_existing_{page_num + 1}".encode()))
+        nav_row = []
+        if page_num > 0:
+            nav_row.append(Button.inline("⬅️ Prev", f"topic_existing_{page_num - 1}".encode()))
+        if end_idx < len(topics):
+            nav_row.append(Button.inline("Next ➡️", f"topic_existing_{page_num + 1}".encode()))
+        if nav_row:
             buttons.append(nav_row)
 
         buttons.append([
-            Button.inline("➕ New Topic", b"topic_create"),
-            Button.inline("🔢 Topic ID", b"topic_manual"),
+            Button.inline("➕ Create New", b"topic_create"),
+            Button.inline("🔢 Manual ID", b"topic_manual")
         ])
         buttons.append([
             Button.inline("💬 General", b"topic_general"),
-            Button.inline("‹ Back", f"dest_topic_pick:{dest_id}".encode()),
+            Button.inline("❌ Cancel", b"cancel_flow")
         ])
 
         text = (
-            f"<b>📑 Select Topic</b>  ·  Page {page_num + 1}/{total_pages}\n"
-            f"<blockquote>Showing {start_idx + 1}–{end_idx} of {len(topics)}</blockquote>"
+            f"📑 <b>Select Topic ({start_idx + 1}-{end_idx} of {len(topics)}):</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Click a topic to upload into it:"
         )
-        await _render_or_edit(event, text, buttons=buttons)
+        await event.edit(text, parse_mode='html', buttons=buttons)
         await event.answer()
 
     elif data.startswith("top_pick:"):
@@ -2118,10 +3331,11 @@ async def callback_handler(event):
             await event.answer("Invalid topic.", alert=True)
             return
         dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
-        stored_title = load_forum_topics().get(str(dest_id), {}).get(str(topic_id), {}).get('title')
-        topic_title = stored_title or (parts[2] if len(parts) > 2 else f"Topic #{topic_id}")
+        stored_title = await get_forum_topic_title(dest_id, topic_id)
+        topic_title = stored_title if stored_title != f"Topic #{topic_id}" else (parts[2] if len(parts) > 2 else stored_title)
         USER_STATES[user_id]['topic_id'] = topic_id
         USER_STATES[user_id]['topic_title'] = topic_title
+        await event.edit(f"✅ Selected Topic: <b>{_esc(topic_title)}</b> (ID: <code>{topic_id}</code>).\nStarting upload...", parse_mode='html')
         await start_confirmed_download(event, user_id)
         await event.answer()
 
@@ -2129,13 +3343,14 @@ async def callback_handler(event):
         if user_id not in USER_STATES:
             await event.answer("Session expired. Please start again.", alert=True)
             return
-        dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
         USER_STATES[user_id]['state'] = 'WAITING_TOPIC_ID'
-        await _render_or_edit(
-            event,
-            "<b>🔢 Enter Topic ID</b>\n\n"
-            "Send the numeric Topic ID (e.g. <code>8</code> or <code>8 My Topic</code>).",
-            buttons=[[Button.inline("‹ Back", f"dest_topic_pick:{dest_id}".encode()), Button.inline("✕ Cancel", b"cancel_flow")]],
+        await event.respond(
+            "🔢 <b>Enter Numeric Topic ID:</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Send the numeric Topic ID (Thread ID) to upload into (e.g. <code>2</code> or <code>12345</code>).\n\n"
+            "💡 <i>Tip: Copy link to any message inside that topic. The number after the group ID is the topic ID.</i>",
+            parse_mode='html',
+            buttons=[[Button.inline("❌ Cancel", b"cancel_flow")]]
         )
         await event.answer()
 
@@ -2144,56 +3359,19 @@ async def callback_handler(event):
             await event.answer("Session expired. Please start again.", alert=True)
             return
         USER_STATES[user_id]['topic_id'] = None
-        USER_STATES[user_id]['topic_title'] = "General Chat"
+        USER_STATES[user_id]['topic_title'] = "General / Main"
+        await event.edit("💬 Selected <b>General / Main Chat</b>. Starting...", parse_mode='html')
         await start_confirmed_download(event, user_id)
         await event.answer()
 
-    elif data.startswith("topics_refresh:"):
-        try:
-            dest_id = int(data.split(":", 1)[1])
-        except ValueError:
-            await event.answer("Invalid group ID.", alert=True)
-            return
-        if USER_STATES.get(user_id, {}).get('standalone'):
-            USER_STATES.pop(user_id, None)
-        text, buttons = await _render_topics_list_view(dest_id)
-        await _render_or_edit(event, text, buttons=buttons)
-        await event.answer("Refreshed")
 
-    elif data.startswith("topics_new:"):
-        try:
-            dest_id = int(data.split(":", 1)[1])
-        except ValueError:
-            await event.answer("Invalid group ID.", alert=True)
-            return
-        USER_STATES[user_id] = {'state': 'WAITING_TOPIC_TITLE', 'dest': dest_id, 'standalone': True}
-        await _render_or_edit(
-            event,
-            "<b>➕ New Forum Topic</b>\n\nSend the title for the new topic.",
-            buttons=[[Button.inline("‹ Back", f"topics_refresh:{dest_id}".encode()), Button.inline("✕ Cancel", b"cancel_flow")]],
-        )
-        await event.answer()
-
-    elif data.startswith("topics_add:"):
-        try:
-            dest_id = int(data.split(":", 1)[1])
-        except ValueError:
-            await event.answer("Invalid group ID.", alert=True)
-            return
-        USER_STATES[user_id] = {'state': 'WAITING_TOPIC_ID', 'dest': dest_id, 'standalone': True}
-        await _render_or_edit(
-            event,
-            "<b>📌 Register Existing Topic</b>\n\nSend <code>&lt;topic_id&gt; [title]</code> (e.g. <code>8 My Topic</code>).",
-            buttons=[[Button.inline("‹ Back", f"topics_refresh:{dest_id}".encode()), Button.inline("✕ Cancel", b"cancel_flow")]],
-        )
-        await event.answer()
-
-
-@client.on(events.NewMessage())
+@client.on(events.NewMessage(incoming=True))
 async def message_handler(event):
+    if getattr(event, "out", False) or (BOT_USER_ID is not None and event.sender_id == BOT_USER_ID):
+        return
     text = (event.text or "").strip()
     if not text or text.startswith('/'):
-        return
+        return  # Ignore empty or command messages here
 
     user_id = event.sender_id
     is_url = text.startswith('http://') or text.startswith('https://')
@@ -2207,23 +3385,33 @@ async def message_handler(event):
         state = USER_STATES[user_id].get('state')
 
         if state == 'WAITING_URL':
-            if is_url:
-                await prompt_url_options(event, user_id, text)
+            if text.startswith('http'):
+                USER_STATES[user_id]['url'] = text
+                domain, service, cur_id, post_id = parse_media_url(text)
+                if post_id:
+                    # Single item detected, skip range prompt
+                    USER_STATES[user_id]['range'] = None
+                    await ask_destination(event, user_id)
+                else:
+                    USER_STATES[user_id]['state'] = 'WAITING_RANGE'
+                    await event.respond(
+                        "📑 <b>Step 2: Choose Download Mode</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        "Do you want to browse and pick files, download all, or specify a page range?",
+                        parse_mode='html',
+                        buttons=[
+                            [Button.inline("📋 Browse & Select Files", b"crawl_album")],
+                            [Button.inline("📄 All Pages / Videos", b"range_all")],
+                            [Button.inline("🔢 Custom Range", b"range_custom")],
+                            [Button.inline("❌ Cancel", b"cancel_flow")]
+                        ]
+                    )
             else:
-                await event.respond(
-                    "❌ <b>Invalid URL</b>\nSend a link starting with <code>http://</code> or <code>https://</code>.",
-                    parse_mode='html',
-                    buttons=[[Button.inline("✕ Cancel", b"cancel_flow")]],
-                    link_preview=False,
-                )
+                await event.respond("❌ <b>Invalid URL.</b>\nPlease send a valid link starting with <code>http</code>.", parse_mode='html')
 
         elif state == 'WAITING_RANGE_INPUT':
             if not parse_page_range(text):
-                await event.respond(
-                    "❌ <b>Invalid Range</b>\nSend a page or range like <code>2</code> or <code>1-3</code>.",
-                    parse_mode='html',
-                    buttons=[[Button.inline("‹ Back", b"back_to_mode"), Button.inline("✕ Cancel", b"cancel_flow")]],
-                )
+                await event.respond("❌ <b>Invalid Range.</b>\nPlease send a page or range (e.g., <code>1-3</code> or <code>1</code>).", parse_mode='html')
                 return
             USER_STATES[user_id]['range'] = text
             await ask_destination(event, user_id)
@@ -2233,61 +3421,42 @@ async def message_handler(event):
                 channel_id = int(text)
                 await handle_dest_selected(event, user_id, channel_id)
             except ValueError:
-                await event.respond(
-                    "❌ <b>Invalid ID</b>\nSend a numeric Channel or Group ID (e.g. <code>-1001234567890</code>).",
-                    parse_mode='html',
-                    buttons=[[Button.inline("‹ Back", b"quick_choose_dest"), Button.inline("✕ Cancel", b"cancel_flow")]],
-                )
+                await event.respond("❌ <b>Invalid ID.</b>\nPlease send a numeric Channel ID.", parse_mode='html')
 
         elif state == 'WAITING_TOPIC_TITLE':
             topic_title = text.strip()
             dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
-            is_standalone = USER_STATES[user_id].get('standalone') or 'url' not in USER_STATES[user_id]
-            status_m = await event.respond(
-                f"⏳ Creating topic <b>{_esc(topic_title)}</b>…",
-                parse_mode='html',
-                link_preview=False,
-            )
+            status_m = await event.respond(f"⏳ Creating topic <b>{_esc(topic_title)}</b> in group...", parse_mode='html')
             try:
                 topic_id = await create_forum_topic_helper(dest_id, topic_title)
                 if topic_id:
-                    if is_standalone:
-                        USER_STATES.pop(user_id, None)
-                        topic_link = _telegram_channel_url(dest_id, topic_id)
-                        link_line = f"\n<b>Link:</b> <a href=\"{topic_link}\">Open Topic</a>" if topic_link else ""
-                        await status_m.edit(
-                            "<b>✅ Topic Created</b>\n"
-                            f"<blockquote><b>Title:</b> {_esc(topic_title)}\n"
-                            f"<b>ID:</b> <code>{topic_id}</code>{link_line}</blockquote>",
-                            parse_mode='html',
-                            buttons=[[
-                                Button.inline("📑 Topics", f"topics_refresh:{dest_id}".encode()),
-                                Button.inline("🏠 Menu", b"main_menu"),
-                            ]],
-                            link_preview=False,
-                        )
-                    else:
-                        USER_STATES[user_id]['topic_id'] = topic_id
-                        USER_STATES[user_id]['topic_title'] = topic_title
-                        await start_confirmed_download(event, user_id, status_msg=status_m)
+                    await status_m.edit(f"✅ Created topic <b>{_esc(topic_title)}</b> (ID: <code>{topic_id}</code>)!")
+                    USER_STATES[user_id]['topic_id'] = topic_id
+                    USER_STATES[user_id]['topic_title'] = topic_title
+                    await start_confirmed_download(event, user_id)
                 else:
                     await status_m.edit(
-                        "⚠️ <b>Could not obtain Topic ID.</b>\nCheck that the bot has 'Manage Topics' permission.",
-                        parse_mode='html',
+                        "⚠️ Failed to obtain topic ID.\n"
+                        "Please verify bot has 'Manage Topics' admin permission in the group.",
                         buttons=[
-                            [Button.inline("➕ Try Again", b"topic_create"), Button.inline("📑 Existing", b"topic_existing_0")],
-                            [Button.inline("💬 General Chat", b"topic_general"), Button.inline("✕ Cancel", b"cancel_flow")],
-                        ],
+                            [Button.inline("➕ Try Again", b"topic_create")],
+                            [Button.inline("📑 Choose Existing Topic", b"topic_existing_0")],
+                            [Button.inline("💬 General / Main Chat", b"topic_general")],
+                            [Button.inline("❌ Cancel", b"cancel_flow")]
+                        ]
                     )
             except Exception as e:
                 logger.error(f"Error creating topic: {e}")
                 await status_m.edit(
-                    f"❌ <b>Topic Creation Failed</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
+                    f"❌ <b>Error creating topic:</b> <code>{_esc(e)}</code>\n\n"
+                    "<i>Make sure the bot has Admin rights with 'Manage Topics' enabled in the group.</i>",
                     parse_mode='html',
                     buttons=[
-                        [Button.inline("➕ Try Again", b"topic_create"), Button.inline("📑 Existing", b"topic_existing_0")],
-                        [Button.inline("💬 General Chat", b"topic_general"), Button.inline("✕ Cancel", b"cancel_flow")],
-                    ],
+                        [Button.inline("➕ Try Again", b"topic_create")],
+                        [Button.inline("📑 Choose Existing Topic", b"topic_existing_0")],
+                        [Button.inline("💬 General / Main Chat", b"topic_general")],
+                        [Button.inline("❌ Cancel", b"cancel_flow")]
+                    ]
                 )
 
         elif state == 'WAITING_TOPIC_ID':
@@ -2297,76 +3466,168 @@ async def message_handler(event):
                 dest_id = USER_STATES[user_id].get('dest', STORAGE_CHANNEL_ID)
                 if len(raw_parts) > 1 and raw_parts[1].strip():
                     topic_title = raw_parts[1].strip()
+                    await save_forum_topic(dest_id, topic_id, topic_title)
                 else:
-                    stored = load_forum_topics().get(str(dest_id), {}).get(str(topic_id))
-                    topic_title = stored['title'] if (stored and stored.get('title')) else f"Topic #{topic_id}"
-                save_forum_topic(dest_id, topic_id, topic_title)
+                    topic_title = await get_forum_topic_title(dest_id, topic_id)
+                    await save_forum_topic(dest_id, topic_id, topic_title, overwrite=False)
+                USER_STATES[user_id]['topic_id'] = topic_id
+                USER_STATES[user_id]['topic_title'] = topic_title
+                await event.respond(f"✅ Selected Topic: <b>{_esc(topic_title)}</b> (ID: <code>{topic_id}</code>).\nStarting upload...", parse_mode='html')
+                await start_confirmed_download(event, user_id)
+            except ValueError:
+                await event.respond("❌ <b>Invalid ID.</b>\nPlease send a valid numeric Topic ID (e.g. <code>8</code> or <code>8 My Topic</code>).", parse_mode='html')
 
-                if USER_STATES[user_id].get('standalone') or 'url' not in USER_STATES[user_id]:
-                    USER_STATES.pop(user_id, None)
+        elif state == 'WAITING_QUEUE_RANGE':
+            qid = USER_STATES[user_id].get('queue_id')
+            await _refresh_queue_from_db()
+            idx, job = _find_queued_job(qid)
+            if job is None:
+                USER_STATES.pop(user_id, None)
+                await event.respond("⚠️ <b>Queued task already started or was removed.</b>", parse_mode='html')
+                return
+            if text.strip().lower() == 'all':
+                job['page_range'] = None
+                job['selected_videos'] = None
+            elif parse_page_range(text):
+                job['page_range'] = text.strip()
+                job['selected_videos'] = None
+            else:
+                await event.respond("❌ <b>Invalid Range.</b>\nPlease send a page or range (e.g., <code>1-3</code> or <code>1</code>), or type <code>all</code>.", parse_mode='html')
+                return
+            await _persist_queued_job_to_db(job, idx + 1)
+            USER_STATES.pop(user_id, None)
+            q_text, q_btns = _build_queue_item_view(qid)
+            if q_text is None:
+                await event.respond("⚠️ <b>Queued task already started or was removed.</b>", parse_mode='html')
+                return
+            await event.respond(f"✅ <b>Updated Queue Pages!</b>\n\n{q_text}", parse_mode='html', buttons=q_btns)
+
+        elif state == 'WAITING_QUEUE_URL':
+            qid = USER_STATES[user_id].get('queue_id')
+            await _refresh_queue_from_db()
+            idx, job = _find_queued_job(qid)
+            if job is None:
+                USER_STATES.pop(user_id, None)
+                await event.respond("⚠️ <b>Queued task already started or was removed.</b>", parse_mode='html')
+                return
+            if not is_url or not parse_media_url(text)[0]:
+                await event.respond("❌ <b>Invalid URL.</b>\nPlease send a valid link starting with <code>http</code>.", parse_mode='html')
+                return
+            job['url'] = text.strip()
+            job['selected_videos'] = None
+            await _persist_queued_job_to_db(job, idx + 1)
+            USER_STATES.pop(user_id, None)
+            q_text, q_btns = _build_queue_item_view(qid)
+            if q_text is None:
+                await event.respond("⚠️ <b>Queued task already started or was removed.</b>", parse_mode='html')
+                return
+            await event.respond(f"✅ <b>Updated Queue URL!</b>\n\n{q_text}", parse_mode='html', buttons=q_btns)
+    else:
+        # Direct URL pasting support without pressing buttons first
+        if is_url:
+            domain, service, cur_id, post_id = parse_media_url(text)
+            if domain:
+                if post_id:
+                    # Single video / file
+                    USER_STATES[user_id] = {
+                        'url': text,
+                        'range': None,
+                        'dest': STORAGE_CHANNEL_ID
+                    }
+                    if len(STORAGE_CHANNELS) > 1:
+                        buttons = [
+                            [Button.inline("🚀 Quick Download (Default)", b"quick_download_confirm")],
+                            [Button.inline("📍 Select Destination / Topic", b"quick_choose_dest")],
+                            [Button.inline("❌ Cancel", b"cancel_flow")]
+                        ]
+                    else:
+                        buttons = [
+                            [Button.inline("🚀 Download Now", b"quick_download_confirm")],
+                            [Button.inline("🧵 Topic Options", b"quick_dest_topic")],
+                            [Button.inline("📍 Custom Channel", b"dest_custom")],
+                            [Button.inline("❌ Cancel", b"cancel_flow")]
+                        ]
                     await event.respond(
-                        "<b>✅ Topic Registered</b>\n"
-                        f"<blockquote><b>Title:</b> {_esc(topic_title)}\n<b>ID:</b> <code>{topic_id}</code></blockquote>",
+                        f"🎬 <b>Single Media Detected!</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"• <b>Platform:</b> {_esc(service.capitalize())}\n"
+                        f"• <b>ID:</b> <code>{_esc(cur_id)}</code>\n"
+                        f"• <b>Destination:</b> Storage Channel\n\n"
+                        f"Start download & upload to Telegram?",
                         parse_mode='html',
-                        buttons=[[
-                            Button.inline("📑 Topics", f"topics_refresh:{dest_id}".encode()),
-                            Button.inline("🏠 Menu", b"main_menu"),
-                        ]],
+                        buttons=buttons
                     )
                 else:
-                    USER_STATES[user_id]['topic_id'] = topic_id
-                    USER_STATES[user_id]['topic_title'] = topic_title
-                    await start_confirmed_download(event, user_id)
-            except ValueError:
+                    # Album or creator profile
+                    USER_STATES[user_id] = {'url': text, 'state': 'WAITING_RANGE'}
+                    await event.respond(
+                        f"📁 <b>{_esc(service.capitalize())} Album/Profile Detected!</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"• <b>Source:</b> <code>{_esc(text[:60])}...</code>\n\n"
+                        f"Do you want to browse files, download all, or specify a page range?",
+                        parse_mode='html',
+                        buttons=[
+                            [Button.inline("📋 Browse & Select Files", b"crawl_album")],
+                            [Button.inline("📄 All Pages / Videos", b"range_all")],
+                            [Button.inline("🔢 Custom Range", b"range_custom")],
+                            [Button.inline("❌ Cancel", b"cancel_flow")]
+                        ]
+                    )
+            else:
                 await event.respond(
-                    "❌ <b>Invalid Topic ID</b>\nSend a numeric ID like <code>8</code> or <code>8 My Topic</code>.",
-                    parse_mode='html',
-                    buttons=[[Button.inline("✕ Cancel", b"cancel_flow")]],
+                    "❌ <b>Unsupported URL format.</b>\n"
+                    "Supported formats:\n"
+                    "• <code>https://xmoviesforyou.com/page/7</code>\n"
+                    "• <code>https://xmoviesforyou.com/devilsfilm-serena-sterling-deepthroat-diagnosis</code>\n"
+                    "• <code>https://uxseries.co/actress/bharti-jha/</code>\n"
+                    "• <code>https://hdmaal.movie/model/bharti-jha/</code>\n"
+                    "• <code>https://hdmaal.movie/jaan-bujh-kar-s2-episode-5/</code>\n"
+                    "• <code>https://uxseries.co/series/shatir/</code>\n"
+                    "• <code>https://uxseries.co/episode/shatir-episode-1/</code>\n"
+                    "• <code>https://viralchut.com/video-slug/</code>\n"
+                    "• <code>https://viralchut.com/category/name/</code>\n"
+                    "• <code>https://bunkr.cr/a/album_id</code>\n"
+                    "• <code>https://bunkr.cr/v/video_id</code>\n"
+                    "• <code>https://coomer.st/onlyfans/user/...</code>",
+                    parse_mode='html'
                 )
-    elif is_url:
-        await prompt_url_options(event, user_id, text)
 
 
 async def ask_destination(event, user_id):
     USER_STATES[user_id]['state'] = 'WAITING_CHANNEL'
-    info = USER_STATES[user_id]
-    if info.get('selected_videos'):
-        item_desc = f"{len(info['selected_videos'])} selected item(s)"
-    elif info.get('range'):
-        item_desc = f"Pages {_esc(info['range'])}"
-    else:
-        item_desc = "All items" if not info.get('dest') else "Single item"
-
     buttons = []
     if len(STORAGE_CHANNELS) <= 1:
-        if STORAGE_CHANNEL_ID:
-            name = await get_chat_title_cached(STORAGE_CHANNEL_ID)
-            is_forum = await is_forum_chat(STORAGE_CHANNEL_ID)
-            badge = "🧵" if is_forum else "📌"
-            buttons.append([Button.inline(f"{badge} {name[:26]}", b"dest_default")])
+        buttons.append([Button.inline("📌 Default Group/Channel", b"dest_default")])
+        buttons.append([Button.inline("🧵 Topic in Default Group", b"dest_default_topic")])
     else:
         for idx, cid in enumerate(STORAGE_CHANNELS):
             name = await get_chat_title_cached(cid)
             is_forum = await is_forum_chat(cid)
-            badge = "🧵" if is_forum else "📌"
-            label = f"{badge} {name[:26]}" if name else f"{badge} Channel {idx + 1}"
-            buttons.append([Button.inline(label, f"dest_pick:{cid}".encode())])
+            label = f"📌 {name[:20]}" if name else f"📌 Channel {idx+1}"
+            row = [Button.inline(label, f"dest_pick:{cid}".encode())]
+            if is_forum:
+                row.append(Button.inline("🧵 Topics", f"dest_topic_pick:{cid}".encode()))
+            buttons.append(row)
 
     buttons.append([Button.inline("🆔 Custom Channel ID", b"dest_custom")])
-    buttons.append([
-        Button.inline("‹ Back", b"back_from_dest"),
-        Button.inline("✕ Cancel", b"cancel_flow"),
-    ])
+    buttons.append([Button.inline("❌ Cancel", b"cancel_flow")])
 
-    text = (
-        "<b>📍 Choose Destination</b>\n"
-        f"<blockquote><b>Queued:</b> {item_desc}</blockquote>\n\n"
-        "Select where to upload (forum groups open topic picker):"
+    desc_text = "Where should I upload the videos?\n"
+    if len(STORAGE_CHANNELS) > 1:
+        desc_text += "• <b>Configured Channels:</b> Select one from the buttons below\n"
+    else:
+        desc_text += "• <b>Default:</b> Auto-detects if group has topics\n• <b>Topic:</b> Create or choose topic in default group\n"
+    desc_text += "• <b>Custom:</b> Enter another channel or group ID"
+
+    await event.respond(
+        "📍 <b>Step 3: Choose Destination</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n" + desc_text,
+        parse_mode='html',
+        buttons=buttons
     )
-    await _render_or_edit(event, text, buttons=buttons)
 
 
-async def start_confirmed_download(event, user_id, status_msg=None):
+async def start_confirmed_download(event, user_id):
     info = USER_STATES.pop(user_id, None)
     if not info:
         return
@@ -2377,113 +3638,148 @@ async def start_confirmed_download(event, user_id, status_msg=None):
     topic_id = info.get('topic_id')
     topic_title = info.get('topic_title')
 
-    dest_name = await get_chat_title_cached(dest) if dest else str(dest)
-    items_label = f"{len(selected_videos)} selected" if selected_videos else _esc(page_range or "All")
-    target_label = _esc(dest_name) + (f" · {_esc(topic_title)}" if topic_title else "")
-
-    initial_text = (
-        "<b>🚀 Starting Pipeline</b>\n"
-        f"<blockquote><b>Source:</b> <code>{_esc(_shorten_url(url, 46))}</code>\n"
-        f"<b>Items:</b> {items_label}\n"
-        f"<b>Target:</b> {target_label}</blockquote>"
+    is_queued, pos, job = await enqueue_download_task(
+        event,
+        url,
+        page_range,
+        dest,
+        selected_videos=selected_videos,
+        topic_id=topic_id,
+        topic_title=topic_title,
     )
-    cancel_markup = [[Button.inline("🛑 Cancel Task", b"cancel_task")]]
+    if is_queued:
+        q_text, q_btns = _format_queued_reply(job, pos)
+        await event.respond(q_text, parse_mode='html', buttons=q_btns)
+        return
 
-    if status_msg is not None:
-        try:
-            await status_msg.edit(initial_text, parse_mode='html', buttons=cancel_markup, link_preview=False)
-        except Exception:
-            status_msg = await event.respond(initial_text, parse_mode='html', buttons=cancel_markup, link_preview=False)
-    else:
-        status_msg = await _render_or_edit(event, initial_text, buttons=cancel_markup)
-
-    asyncio.create_task(
-        download_and_upload(
-            event,
-            url,
-            None if selected_videos else page_range,
-            dest,
-            selected_videos=selected_videos,
-            topic_id=topic_id,
-            status_msg=status_msg,
+    topic_info = f"\n🧵 <b>Topic:</b> {_esc(topic_title)} (<code>{topic_id}</code>)" if topic_id else ""
+    if selected_videos:
+        await event.respond(
+            f"✅ <b>Starting Download!</b>\n\n"
+            f"🔗 <b>Source:</b> {_esc(url)}\n"
+            f"📦 <b>Selected Files:</b> {len(selected_videos)} items\n"
+            f"📍 <b>Destination:</b> <code>{dest}</code>{topic_info}",
+            parse_mode='html'
         )
-    )
+    else:
+        await event.respond(
+            f"✅ <b>Starting Download!</b>\n\n"
+            f"🔗 <b>Source:</b> {_esc(url)}\n"
+            f"📄 <b>Range:</b> {_esc(page_range or 'All')}\n"
+            f"📍 <b>Destination:</b> <code>{dest}</code>{topic_info}",
+            parse_mode='html'
+        )
 
 
 async def _dispatch_url_command(event, url: str | None, page_range: str | None, usage_text: str):
     if not await check_admin_or_notify(event):
         return
     if not url:
-        await event.respond(usage_text, parse_mode='html', link_preview=False)
+        await event.respond(usage_text, parse_mode='html')
         return
     dest_id, topic_id = _extract_target_and_topic(event)
-    asyncio.create_task(download_and_upload(event, url, page_range, dest_id, topic_id=topic_id))
+    is_queued, pos, job = await enqueue_download_task(
+        event, url, page_range, dest_id, topic_id=topic_id
+    )
+    if is_queued:
+        q_text, q_btns = _format_queued_reply(job, pos)
+        await event.respond(q_text, parse_mode='html', buttons=q_btns)
 
 
-@client.on(events.NewMessage(pattern=r"^/download(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/download(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def download_handler(event):
     await _dispatch_url_command(
         event,
         event.pattern_match.group(1),
         event.pattern_match.group(2),
-        "<b>📥 Download Usage</b>\n"
-        "<blockquote><code>/download &lt;url&gt;</code> — Download all items\n"
-        "<code>/download &lt;url&gt; 1-3</code> — Download pages 1–3</blockquote>\n\n"
-        "Or simply paste any URL directly in chat.",
+        "📥 <b>How to Download:</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Simply <b>paste any link</b> directly into this chat, or use:\n\n"
+        "• <code>/download &lt;url&gt;</code> - Download all items\n"
+        "• <code>/download &lt;url&gt; &lt;pages&gt;</code> - Download specific pages (e.g. <code>1-3</code>)\n"
+        "• <code>/crawl &lt;url&gt;</code> - Crawl & select videos from any webpage\n\n"
+        "<b>Supported Platforms:</b>\n"
+        "• <b>Universal Web:</b> Any website, tube, blog, gallery, or direct media\n"
+        "• <b>Viralchut:</b> Single videos, Categories, Tags, Search\n"
+        "• <b>Bunkr:</b> Albums (<code>/a/</code>) & Videos (<code>/v/</code>, <code>/f/</code>)\n"
+        "• <b>Coomer / Kemono:</b> Creator profiles & single posts",
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/pimpbunny(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/pimpbunny(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def pimpbunny_command_handler(event):
     await _dispatch_url_command(
         event,
         event.pattern_match.group(1),
         event.pattern_match.group(2),
-        "<b>🐰 PimpBunny</b>\n<blockquote><code>/pimpbunny &lt;url&gt; [pages]</code></blockquote>",
+        "🐰 <b>PimpBunny Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Usage:\n"
+        "• <code>/pimpbunny https://pimpbunny.com/videos/video-slug/</code>\n"
+        "• <code>/pimpbunny https://pimpbunny.com/onlyfans-creators/model-slug/</code>\n"
+        "• <code>/pimpbunny https://pimpbunny.com/categories/bbc/</code>\n"
+        "• <code>/pimpbunny https://pimpbunny.com/ 1-3</code>\n\n"
+        "Or simply paste any PimpBunny link directly into this chat!",
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/uxseries(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/uxseries(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def uxseries_command_handler(event):
     await _dispatch_url_command(
         event,
         event.pattern_match.group(1),
         event.pattern_match.group(2),
-        "<b>✨ UXSeries</b>\n<blockquote><code>/uxseries &lt;url&gt; [pages]</code></blockquote>",
+        "✨ <b>UXSeries Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape HD Web Series, Actresses, Episodes & Platforms from UXSeries!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/uxseries https://uxseries.co/actress/bharti-jha/</code>\n"
+        "• <code>/uxseries https://uxseries.co/actress/bharti-jha/ 1-2</code>\n"
+        "• <code>/uxseries https://uxseries.co/series/shatir/</code>\n"
+        "• <code>/uxseries https://uxseries.co/episode/shatir-episode-1/</code>\n"
+        "• <code>/uxseries https://uxseries.co/platform/ullu/</code>\n\n"
+        "Or simply paste any UXSeries link directly into this chat!",
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/hdmaal(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/hdmaal(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def hdmaal_command_handler(event):
     await _dispatch_url_command(
         event,
         event.pattern_match.group(1),
         event.pattern_match.group(2),
-        "<b>🎬 HDMaal</b>\n<blockquote><code>/hdmaal &lt;url&gt; [pages]</code></blockquote>",
+        "🎬 <b>HDMaal Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape 18+ Web Series, Models, Episodes & OTTs from HDMaal!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/hdmaal https://hdmaal.movie/model/bharti-jha/</code>\n"
+        "• <code>/hdmaal https://hdmaal.movie/model/bharti-jha/ 1-2</code>\n"
+        "• <code>/hdmaal https://hdmaal.movie/jaan-bujh-kar-s2-episode-5/</code>\n"
+        "• <code>/hdmaal https://hdmaal.movie/ott/voovi/</code>\n\n"
+        "Or simply paste any HDMaal link directly into this chat!",
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/xmovies(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/xmovies(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def xmovies_command_handler(event):
     await _dispatch_url_command(
         event,
         event.pattern_match.group(1),
         event.pattern_match.group(2),
-        "<b>🎥 XMoviesForYou</b>\n<blockquote><code>/xmovies &lt;url&gt; [pages]</code></blockquote>",
+        "🎬 <b>XMoviesForYou Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape HD Videos, Studios, Pornstars, Categories & Playlists from XMoviesForYou!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/xmovies https://xmoviesforyou.com/page/7</code>\n"
+        "• <code>/xmovies https://xmoviesforyou.com/page/7 7-8</code>\n"
+        "• <code>/xmovies https://xmoviesforyou.com/devilsfilm-serena-sterling-deepthroat-diagnosis</code>\n"
+        "• <code>/xmovies https://xmoviesforyou.com/studio/devilsfilm</code>\n"
+        "• <code>/xmovies https://xmoviesforyou.com/pornstar/serena-sterling</code>\n\n"
+        "Or simply paste any XMoviesForYou link directly into this chat!",
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/bunkr(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
-async def bunkr_command_handler(event):
-    await _dispatch_url_command(
-        event,
-        event.pattern_match.group(1),
-        event.pattern_match.group(2),
-        "<b>⚡ Bunkr</b>\n<blockquote><code>/bunkr &lt;url&gt; [pages]</code></blockquote>",
-    )
-
-
-@client.on(events.NewMessage(pattern=r"^/crawl(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/crawl(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def crawl_command_handler(event):
     if not await check_admin_or_notify(event):
         return
@@ -2491,121 +3787,128 @@ async def crawl_command_handler(event):
     page_range = event.pattern_match.group(2)
     if not url:
         await event.respond(
-            "<b>🕷️ Crawl & Select</b>\n"
-            "<blockquote><code>/crawl &lt;url&gt; [pages]</code></blockquote>\n\n"
-            "Scans any webpage and lets you pick specific videos.",
-            parse_mode='html',
-            link_preview=False,
+            "🕷️ <b>Universal Web Video Crawler</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Crawl and scrape video links from <b>any</b> website, gallery, blog, tube, or profile!\n\n"
+            "<b>Usage:</b>\n"
+            "• <code>/crawl https://example.com/gallery/</code>\n"
+            "• <code>/crawl https://example.com/videos/ 1-3</code>\n\n"
+            "Or simply paste any URL directly into this chat!",
+            parse_mode='html'
         )
         return
 
     user_id = event.sender_id
     USER_STATES[user_id] = {'url': url, 'range': page_range, 'dest': STORAGE_CHANNEL_ID}
-    status_m = await event.respond(
-        f"<b>⏳ Scanning Page</b>\n<blockquote><code>{_esc(_shorten_url(url, 48))}</code></blockquote>",
-        parse_mode='html',
-        link_preview=False,
-    )
+    status_m = await event.respond("⏳ <b>Crawling Webpage for Videos...</b>\nScanning source and extracting file list, please wait...", parse_mode='html')
     try:
         domain, service, cur_id, post_id = parse_media_url(url)
         pr = parse_page_range(page_range) if page_range else None
         posts = await fetch_all_posts(domain, service, cur_id, page_range=pr, post_id=None)
         if not posts:
-            await status_m.edit("❌ <b>No posts found on this page.</b>", parse_mode='html', link_preview=False)
+            await status_m.edit("❌ <b>No videos found on this webpage.</b>", parse_mode='html')
             return
         videos = extract_video_urls(domain, posts)
         if not videos:
-            await status_m.edit("⚠️ <b>No downloadable videos found.</b>", parse_mode='html', link_preview=False)
+            await status_m.edit("⚠️ <b>No downloadable videos found on this webpage.</b>", parse_mode='html')
             return
         USER_STATES[user_id]['videos'] = videos
         USER_STATES[user_id]['selected'] = set()
         USER_STATES[user_id]['browser_page'] = 0
         text, buttons = render_album_browser(user_id)
-        await status_m.edit(text, parse_mode='html', buttons=buttons, link_preview=False)
+        await status_m.edit(text, parse_mode='html', buttons=buttons)
     except Exception as e:
         logger.error(f"Error crawling webpage: {e}")
-        await status_m.edit(
-            f"❌ <b>Scan Error</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
-            parse_mode='html',
-            link_preview=False,
-        )
+        await status_m.edit(f"❌ <b>Error crawling webpage:</b> {_esc(e)}", parse_mode='html')
 
 
-@client.on(events.NewMessage(pattern=r"^/stats(?:@\S+)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/bunkr(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+async def bunkr_command_handler(event):
+    await _dispatch_url_command(
+        event,
+        event.pattern_match.group(1),
+        event.pattern_match.group(2),
+        "⚡ <b>Bunkr Downloader</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Usage:\n"
+        "• <code>/bunkr https://bunkr.cr/a/album_id</code>\n"
+        "• <code>/bunkr https://bunkr.cr/v/video_id</code>\n\n"
+        "Or simply paste any Bunkr URL directly into this chat!",
+    )
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/stats(?:@\S+)?$"))
 async def stats_command_handler(event):
     if not await check_admin_or_notify(event):
         return
-    text, buttons = await _build_stats_view()
-    await event.respond(text, parse_mode='html', buttons=buttons, link_preview=False)
+    stat_text, buttons = await _build_status_view(
+        header="📊 <b>Uploader & Storage Overview</b>",
+        refresh_data=b"stats_info",
+    )
+    await event.respond(stat_text, parse_mode='html', buttons=buttons)
 
 
-@client.on(events.NewMessage(pattern=r"^/cancel(?:@\S+)?$"))
-async def cancel_command_handler(event):
+@client.on(events.NewMessage(incoming=True, pattern=r"^/status(?:@\S+)?$"))
+async def status_command_handler(event):
     if not await check_admin_or_notify(event):
         return
-    user_id = event.sender_id
-    had_state = USER_STATES.pop(user_id, None) is not None
-    task = RUNNING_TASKS.get(user_id)
-    if task:
-        task.cancel()
-        await event.respond("🛑 <b>Cancelling active task…</b>", parse_mode='html')
-    elif had_state:
-        await event.respond(
-            "<b>✕ Cancelled</b>",
-            parse_mode='html',
-            buttons=[[Button.inline("🏠 Menu", b"main_menu")]],
-        )
-    else:
-        await event.respond(
-            "ℹ️ <b>Nothing active to cancel.</b>",
-            parse_mode='html',
-            buttons=[[Button.inline("🏠 Menu", b"main_menu")]],
-        )
+    status_text, buttons = await _build_status_view()
+    await event.respond(status_text, parse_mode='html', buttons=buttons)
 
 
-@client.on(events.NewMessage(pattern=r"^/newtopic(?:@\S+)?(?:\s+(.+))?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/queue(?:@\S+)?$"))
+async def queue_command_handler(event):
+    if not await check_admin_or_notify(event):
+        return
+    await _refresh_queue_from_db()
+    q_text, buttons = _build_queue_view(0)
+    await event.respond(q_text, parse_mode='html', buttons=buttons)
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/newtopic(?:@\S+)?(?:\s+(.+))?$"))
 async def newtopic_command_handler(event):
     if not await check_admin_or_notify(event):
         return
     title = event.pattern_match.group(1)
     if not title:
         await event.respond(
-            "<b>➕ New Topic</b>\n<blockquote><code>/newtopic &lt;title&gt;</code></blockquote>",
-            parse_mode='html',
+            "ℹ️ <b>Usage:</b> <code>/newtopic &lt;Title&gt;</code>\n\n"
+            "Creates a new forum topic in your forum group.\n"
+            "<i>Example:</i> <code>/newtopic Serena Sterling</code>",
+            parse_mode='html'
         )
         return
 
     dest_id = await _resolve_forum_dest(event)
-    status_m = await event.respond(
-        f"⏳ Creating topic <b>{_esc(title)}</b>…",
-        parse_mode='html',
-        link_preview=False,
-    )
+    status_m = await event.respond(f"⏳ Creating topic <b>{_esc(title)}</b> in group <code>{dest_id}</code>...", parse_mode='html')
     try:
         topic_id = await create_forum_topic_helper(dest_id, title)
         if topic_id:
-            save_forum_topic(dest_id, topic_id, title)
-            topic_link = _telegram_channel_url(dest_id, topic_id)
-            link_line = f"\n<b>Link:</b> <a href=\"{topic_link}\">Open Topic</a>" if topic_link else ""
+            clean_id = str(abs(dest_id))
+            if clean_id.startswith("100"):
+                clean_id = clean_id[3:]
+            topic_link = f"https://t.me/c/{clean_id}/{topic_id}"
             await status_m.edit(
-                "<b>✅ Topic Created</b>\n"
-                f"<blockquote><b>Title:</b> {_esc(title)}\n"
-                f"<b>ID:</b> <code>{topic_id}</code>\n"
-                f"<b>Group:</b> <code>{dest_id}</code>{link_line}</blockquote>",
-                parse_mode='html',
-                buttons=[[Button.inline("📑 Topics", f"topics_refresh:{dest_id}".encode())]],
-                link_preview=False,
+                f"✅ <b>Topic Created Successfully!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Title:</b> {_esc(title)}\n"
+                f"• <b>Topic ID:</b> <code>{topic_id}</code>\n"
+                f"• <b>Group:</b> <code>{dest_id}</code>\n"
+                f"• <b>Link:</b> <a href=\"{topic_link}\">Open Topic</a>\n\n"
+                "Saved! It will now appear in 📑 <b>Choose Existing Topic</b>.",
+                parse_mode='html'
             )
         else:
-            await status_m.edit("❌ Failed to obtain topic ID. Check bot permissions.", parse_mode='html')
+            await status_m.edit("❌ Failed to obtain topic ID. Check bot permissions in the group.")
     except Exception as e:
         await status_m.edit(
-            f"❌ <b>Topic Creation Failed</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
-            parse_mode='html',
+            f"❌ <b>Error creating topic:</b> <code>{_esc(e)}</code>\n\n"
+            "<i>Ensure the bot is an Admin with 'Manage Topics' permission in the group.</i>",
+            parse_mode='html'
         )
 
 
-@client.on(events.NewMessage(pattern=r"^/addtopic(?:@\S+)?(?:\s+(\d+)(?:\s+(.+))?)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/addtopic(?:@\S+)?(?:\s+(\d+)(?:\s+(.+))?)?$"))
 async def addtopic_command_handler(event):
     if not await check_admin_or_notify(event):
         return
@@ -2613,8 +3916,10 @@ async def addtopic_command_handler(event):
     topic_title = event.pattern_match.group(2)
     if not topic_id_str:
         await event.respond(
-            "<b>📌 Register Topic</b>\n<blockquote><code>/addtopic &lt;topic_id&gt; [title]</code></blockquote>",
-            parse_mode='html',
+            "ℹ️ <b>Usage:</b> <code>/addtopic &lt;Topic_ID&gt; [Title]</code>\n\n"
+            "Registers an existing forum topic so it appears in the bot's topic selector.\n"
+            "<i>Example:</i> <code>/addtopic 8 Charli O</code>",
+            parse_mode='html'
         )
         return
 
@@ -2622,60 +3927,91 @@ async def addtopic_command_handler(event):
     topic_title = topic_title.strip() if topic_title else f"Topic #{topic_id}"
     dest_id = await _resolve_forum_dest(event)
 
-    save_forum_topic(dest_id, topic_id, topic_title)
+    await save_forum_topic(dest_id, topic_id, topic_title)
     await event.respond(
-        "<b>✅ Topic Registered</b>\n"
-        f"<blockquote><b>Title:</b> {_esc(topic_title)}\n"
-        f"<b>ID:</b> <code>{topic_id}</code>\n"
-        f"<b>Group:</b> <code>{dest_id}</code></blockquote>",
-        parse_mode='html',
-        buttons=[[Button.inline("📑 Topics", f"topics_refresh:{dest_id}".encode())]],
+        f"✅ <b>Topic Registered!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Group:</b> <code>{dest_id}</code>\n"
+        f"• <b>Topic ID:</b> <code>{topic_id}</code>\n"
+        f"• <b>Title:</b> {_esc(topic_title)}\n\n"
+        "It will now appear in the 📑 <b>Choose Existing Topic</b> menu!",
+        parse_mode='html'
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/deltopic(?:@\S+)?(?:\s+(\d+))?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/deltopic(?:@\S+)?(?:\s+(\d+))?$"))
 async def deltopic_command_handler(event):
     if not await check_admin_or_notify(event):
         return
     topic_id_str = event.pattern_match.group(1)
     if not topic_id_str:
         await event.respond(
-            "<b>🗑️ Remove Topic</b>\n<blockquote><code>/deltopic &lt;topic_id&gt;</code></blockquote>",
-            parse_mode='html',
+            "ℹ️ <b>Usage:</b> <code>/deltopic &lt;Topic_ID&gt;</code>\n\n"
+            "Removes a topic from the bot's selector list.\n"
+            "<i>Example:</i> <code>/deltopic 8</code>",
+            parse_mode='html'
         )
         return
 
     topic_id = int(topic_id_str)
     dest_id = await _resolve_forum_dest(event)
 
-    delete_forum_topic(dest_id, topic_id)
+    await delete_forum_topic(dest_id, topic_id)
     await event.respond(
-        f"🗑️ Removed Topic <code>{topic_id}</code> from group <code>{dest_id}</code>.",
-        parse_mode='html',
+        f"🗑️ Removed Topic ID <code>{topic_id}</code> from group <code>{dest_id}</code>.",
+        parse_mode='html'
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/topics(?:@\S+)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/topics(?:@\S+)?$"))
 async def topics_command_handler(event):
     if not await check_admin_or_notify(event):
         return
     dest_id = await _resolve_forum_dest(event)
-    status_m = await event.respond(
-        f"⏳ Loading topics for <code>{dest_id}</code>…",
-        parse_mode='html',
-    )
+
+    status_m = await event.respond(f"⏳ Fetching topics from group <code>{dest_id}</code>...", parse_mode='html')
     try:
-        text, buttons = await _render_topics_list_view(dest_id)
-        await status_m.edit(text, parse_mode='html', buttons=buttons, link_preview=False)
-    except Exception as e:
-        await status_m.edit(
-            f"❌ <b>Error Loading Topics</b>\n<blockquote><code>{_esc(e)}</code></blockquote>",
-            parse_mode='html',
+        topics = await get_forum_topics_list(dest_id, limit=30)
+        if not topics:
+            await status_m.edit(
+                f"⚠️ <b>No topics found for group <code>{dest_id}</code>.</b>\n\n"
+                "• Use <code>/addtopic &lt;id&gt; &lt;name&gt;</code> to register an existing topic.\n"
+                "• Or use <code>/newtopic &lt;title&gt;</code> to create a new one.\n"
+                "• Or talk in that topic in the group so the bot auto-registers it!",
+                parse_mode='html'
+            )
+            return
+
+        chat_name = await get_chat_title_cached(dest_id)
+        clean_id = str(abs(dest_id))
+        if clean_id.startswith("100"):
+            clean_id = clean_id[3:]
+
+        text = (
+            f"📑 <b>Forum Topics in {_esc(chat_name)} (<code>{dest_id}</code>):</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
         )
 
+        for t in topics:
+            link = f"https://t.me/c/{clean_id}/{t['id']}"
+            status = "🔒 Closed" if t.get('closed') else "🟢 Active"
+            text += f"• <a href=\"{link}\"><b>{_esc(t['title'])}</b></a> (ID: <code>{t['id']}</code>) - {status}\n"
 
-@client.on(events.NewMessage(pattern=r"^/id(?:@\S+)?$"))
+        text += (
+            "\n💡 <i>Commands:</i>\n"
+            "• <code>/addtopic &lt;id&gt; &lt;title&gt;</code> - Register existing topic\n"
+            "• <code>/newtopic &lt;title&gt;</code> - Create new topic\n"
+            "• <code>/deltopic &lt;id&gt;</code> - Remove from list"
+        )
+        await status_m.edit(text, parse_mode='html')
+    except Exception as e:
+        await status_m.edit(f"❌ <b>Error fetching topics:</b> <code>{_esc(e)}</code>", parse_mode='html')
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/id(?:@\S+)?$"))
 async def id_command_handler(event):
+    if getattr(event, "out", False) or (BOT_USER_ID is not None and event.sender_id == BOT_USER_ID):
+        return
     chat = await event.get_chat()
     chat_title = getattr(chat, 'title', None) or getattr(chat, 'first_name', 'Private Chat')
     chat_id = event.chat_id
@@ -2688,20 +4024,24 @@ async def id_command_handler(event):
     if reply_to:
         topic_id = getattr(reply_to, 'reply_to_top_id', None) or getattr(reply_to, 'reply_to_msg_id', None)
         if topic_id and is_group and is_forum:
-            stored = load_forum_topics().get(str(chat_id), {})
-            if str(topic_id) not in stored:
-                save_forum_topic(chat_id, topic_id, f"Topic #{topic_id}")
+            await save_forum_topic(chat_id, topic_id, f"Topic #{topic_id}", overwrite=False)
 
-    lines = [
-        "<b>🆔 Chat Info</b>",
-        f"<blockquote><b>Chat:</b> {_esc(chat_title)}",
-        f"<b>Chat ID:</b> <code>{chat_id}</code>",
-        f"<b>Type:</b> {'Group / Channel' if is_group else 'Private'}  ·  <b>Forum:</b> {'🟢 Yes' if is_forum else '⚪ No'}",
-    ]
+    text = (
+        "🆔 <b>Chat & ID Information</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Chat Name:</b> {_esc(chat_title)}\n"
+        f"• <b>Chat ID:</b> <code>{chat_id}</code>\n"
+        f"• <b>Chat Type:</b> {'Supergroup / Channel' if is_group else 'Private Chat'}\n"
+        f"• <b>Forum Topics Enabled:</b> {'🟢 Yes' if is_forum else '⚪ No'}\n"
+    )
     if topic_id:
-        lines.append(f"<b>Topic ID:</b> <code>{topic_id}</code>")
-    lines.append(f"<b>Your ID:</b> <code>{user_id}</code></blockquote>")
-    await event.respond("\n".join(lines), parse_mode='html', link_preview=False)
+        text += f"• <b>Current Topic ID:</b> <code>{topic_id}</code>\n"
+    text += (
+        f"• <b>Your User ID:</b> <code>{user_id}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "💡 <i>Copy the Chat ID above to use in <code>STORAGE_CHANNEL_ID</code> in <code>.env</code>.</i>"
+    )
+    await event.respond(text, parse_mode='html')
 
 
 @client.on(events.NewMessage())
@@ -2711,39 +4051,70 @@ async def auto_track_topics_in_groups(event):
     chat_id = event.chat_id
     action = getattr(event.message, 'action', None)
     if isinstance(action, types.MessageActionTopicCreate):
-        save_forum_topic(chat_id, event.message.id, action.title)
+        await save_forum_topic(chat_id, event.message.id, action.title)
         logger.info(f"Auto-saved forum topic in {chat_id}: '{action.title}' (ID: {event.message.id})")
     elif isinstance(action, types.MessageActionTopicEdit):
         if getattr(action, 'title', None):
-            save_forum_topic(chat_id, event.message.id, action.title)
+            await save_forum_topic(chat_id, event.message.id, action.title)
     elif getattr(event.message, 'reply_to', None) and getattr(event.message.reply_to, 'forum_topic', False):
         top_id = getattr(event.message.reply_to, 'reply_to_top_id', None) or getattr(event.message.reply_to, 'reply_to_msg_id', None)
         if top_id:
-            stored = load_forum_topics().get(str(chat_id), {})
-            if str(top_id) not in stored:
-                save_forum_topic(chat_id, top_id, f"Topic #{top_id}")
+            await save_forum_topic(chat_id, top_id, f"Topic #{top_id}", overwrite=False)
 
 
-@client.on(events.NewMessage(pattern=r"^/help(?:@\S+)?$"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/help(?:@\S+)?$"))
 async def help_command_handler(event):
     if not await check_admin_or_notify(event):
         return
-    text, buttons = _build_help_view()
-    await event.respond(text, parse_mode='html', buttons=buttons, link_preview=False)
+    help_text = (
+        "📖 <b>Help Guide</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "<b>Commands:</b>\n"
+        "• /start - 🚀 Open main menu & status\n"
+        "• /download [url] - 📥 Download all items\n"
+        "• /crawl [url] - 🕷️ Crawl & select videos from any webpage\n"
+        "• /newtopic &lt;title&gt; - ➕ Create a new forum topic in group\n"
+        "• /addtopic &lt;id&gt; [title] - 📌 Register an existing topic in group\n"
+        "• /deltopic &lt;id&gt; - 🗑️ Remove topic from list\n"
+        "• /topics - 📑 List active forum topics in group\n"
+        "• /id - 🆔 Get chat ID, topic ID & user ID\n"
+        "• /uxseries [url] - ✨ Quick UXSeries scraper\n"
+        "• /hdmaal [url] - 🎬 Quick HDMaal scraper\n"
+        "• /xmovies [url] - 🎥 Quick XMoviesForYou scraper\n"
+        "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
+        "• /bunkr [url] - ⚡ Quick Bunkr scraper\n"
+        "• /status - 📡 Active tasks, admin, remaining & queue\n"
+        "• /queue - 📋 View and edit upcoming download queue\n"
+        "• /stats - 📊 Storage & bot stats\n"
+        "• /help - ❓ Show this guide\n\n"
+        "<b>Topic Support:</b>\n"
+        "When uploading to a Telegram group with topics enabled, you can choose to create a new topic, pick an existing one, or upload to General chat."
+    )
+    await event.respond(help_text, parse_mode='html')
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 async def set_bot_commands():
     commands = [
-        BotCommand(command="start", description="Open main menu"),
-        BotCommand(command="download", description="Download media from URL"),
-        BotCommand(command="crawl", description="Browse and select files from URL"),
-        BotCommand(command="topics", description="Manage forum topics"),
-        BotCommand(command="stats", description="System and storage status"),
-        BotCommand(command="id", description="Show chat, topic, and user IDs"),
-        BotCommand(command="cancel", description="Cancel active task or prompt"),
-        BotCommand(command="help", description="Quick usage guide"),
+        BotCommand(command="start", description="🚀 Open main menu & status"),
+        BotCommand(command="download", description="📥 Download from any URL"),
+        BotCommand(command="crawl", description="🕷️ Crawl & select from any webpage"),
+        BotCommand(command="newtopic", description="➕ Create a new topic in group"),
+        BotCommand(command="addtopic", description="📌 Register an existing topic in group"),
+        BotCommand(command="deltopic", description="🗑️ Remove topic from list"),
+        BotCommand(command="topics", description="📑 List forum topics in group"),
+        BotCommand(command="id", description="🆔 Get chat ID, topic ID & user ID"),
+        BotCommand(command="xmovies", description="🎥 Quick XMoviesForYou scraper"),
+        BotCommand(command="uxseries", description="✨ Quick UXSeries scraper"),
+        BotCommand(command="hdmaal", description="🎬 Quick HDMaal scraper"),
+        BotCommand(command="pimpbunny", description="🐰 Quick PimpBunny scraper"),
+        BotCommand(command="viralchut", description="🔥 Quick Viralchut scraper"),
+        BotCommand(command="bunkr", description="⚡ Quick Bunkr downloader"),
+        BotCommand(command="status", description="📡 Active tasks, queue & bot status"),
+        BotCommand(command="queue", description="📋 View and edit download queue"),
+        BotCommand(command="stats", description="📊 Show uploader & storage stats"),
+        BotCommand(command="help", description="❓ Show help guide"),
     ]
     await client(functions.bots.SetBotCommandsRequest(
         scope=BotCommandScopeDefault(),
@@ -2760,8 +4131,14 @@ async def main():
     await client.connect()
     if not await client.is_user_authorized():
         await client.sign_in(bot_token=BOT_TOKEN)
+    me = await client.get_me()
+    if me and getattr(me, "id", None):
+        global BOT_USER_ID
+        BOT_USER_ID = int(me.id)
     print("✅ Setting commands...")
     await set_bot_commands()
+    await sync_forum_topics_to_supabase()
+    await sync_download_queue_on_startup()
     print("✅ Online.")
     await client.run_until_disconnected()
 
