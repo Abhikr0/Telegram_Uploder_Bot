@@ -1052,7 +1052,11 @@ async def upload_http_stream(
     background_task: Optional[asyncio.Task] = None
 
     try:
-        async with httpx.AsyncClient(timeout=t, follow_redirects=True) as http:
+        http_limits = httpx.Limits(
+            max_connections=max(16, http_conns * 2),
+            max_keepalive_connections=max(12, http_conns * 2),
+        )
+        async with httpx.AsyncClient(timeout=t, follow_redirects=True, limits=http_limits) as http:
             first_bytes = bytearray()
             use_multi_range = False
 
@@ -1086,18 +1090,14 @@ async def upload_http_stream(
                         )
 
                     uploader = ParallelTransferrer(client)
-                    part_size, part_count, is_large = await uploader.init_upload(
-                        file_id,
-                        file_size,
-                        connection_count=connection_count,
-                        pipeline_depth=pipeline_depth,
+                    init_task = asyncio.create_task(
+                        uploader.init_upload(
+                            file_id,
+                            file_size,
+                            connection_count=connection_count,
+                            pipeline_depth=pipeline_depth,
+                        )
                     )
-
-                    queue_cap = max(
-                        4,
-                        min(16, (len(uploader.senders or ()) * pipeline_depth) + 4),
-                    )
-                    part_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_cap)
 
                     if resp.status_code == 206 and file_size > probe_size and http_conns > 1:
                         expected_first = min(probe_size, file_size)
@@ -1110,7 +1110,11 @@ async def upload_http_stream(
                                 if need <= 0:
                                     break
                                 first_bytes.extend(chunk[:need])
+                            part_size, part_count, is_large = await init_task
                         except (httpx.HTTPError, IOError, OSError, asyncio.TimeoutError):
+                            if not init_task.done():
+                                init_task.cancel()
+                                await asyncio.gather(init_task, return_exceptions=True)
                             await uploader.finish_upload()
                             uploader = None
                             if init_attempt < 3:
@@ -1118,6 +1122,11 @@ async def upload_http_stream(
                                 continue
                             raise
                         if len(first_bytes) == expected_first:
+                            queue_cap = max(
+                                6,
+                                min(24, (len(uploader.senders or ()) * pipeline_depth) + 6),
+                            )
+                            part_queue = asyncio.Queue(maxsize=queue_cap)
                             use_multi_range = True
                             break
                         await uploader.finish_upload()
@@ -1128,6 +1137,13 @@ async def upload_http_stream(
                         raise IOError(
                             f"Initial segment truncated for {file_name}: {len(first_bytes)}/{expected_first}"
                         )
+
+                    part_size, part_count, is_large = await init_task
+                    queue_cap = max(
+                        6,
+                        min(24, (len(uploader.senders or ()) * pipeline_depth) + 6),
+                    )
+                    part_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_cap)
 
                     # Single-stream path (200 OK or small file <= probe_size or http_conns == 1).
                     mode_desc = "single-stream"
@@ -1205,7 +1221,11 @@ async def upload_http_stream(
                 raise IOError(f"Failed to initialize HTTP stream for {file_name}")
 
             # Multi-range streaming path with bounded sliding window.
-            segment_size = max(part_size * 2, 1024 * 1024)
+            segment_size = (
+                max(part_size * 4, 2 * 1024 * 1024)
+                if file_size > 20 * 1024 * 1024
+                else max(part_size * 2, 1024 * 1024)
+            )
             mode_desc = f"multi-range x{http_conns}"
             log.info(
                 "Streaming %s (%.1f MB, %s, %d MTProto conns x%d pipeline)",

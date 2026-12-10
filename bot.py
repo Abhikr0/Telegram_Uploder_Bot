@@ -4,6 +4,8 @@ import json
 import html
 import asyncio
 import logging
+from collections import deque
+from logging.handlers import RotatingFileHandler
 import shutil
 import time
 import uuid
@@ -41,12 +43,52 @@ from pimpbunny_adapter import (
 )
 
 hachoir.core.config.quiet = True
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 logger = logging.getLogger(__name__)
 for noisy in ("telethon", "asyncio", "httpx"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
 logging.getLogger("hachoir").setLevel(logging.ERROR)
 _IS_TTY: bool = sys.stderr.isatty()
+LOG_FILE = Path(__file__).parent / "bot.log"
+RESTART_MARKER_FILE = Path(__file__).parent / ".restart_marker.json"
+_RESTART_REQUESTED: bool = False
+_LOG_BUFFER: deque[tuple[int, str]] = deque(maxlen=250)
+
+
+class _MemoryLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            _LOG_BUFFER.append((record.levelno, self.format(record)))
+        except Exception:
+            pass
+
+
+def _attach_memory_log_handler() -> None:
+    root = logging.getLogger()
+    if not any(isinstance(h, _MemoryLogHandler) for h in root.handlers):
+        mem_handler = _MemoryLogHandler()
+        mem_handler.setLevel(logging.INFO)
+        mem_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(mem_handler)
+
+
+def _setup_file_logging() -> None:
+    root = logging.getLogger()
+    target = str(LOG_FILE.resolve())
+    for h in root.handlers:
+        if isinstance(h, RotatingFileHandler) and getattr(h, "baseFilename", None) == target:
+            return
+    try:
+        fh = RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(fh)
+    except OSError as e:
+        logger.warning(f"Could not open log file {LOG_FILE}: {e}")
+
+
+_attach_memory_log_handler()
 
 if sys.platform == "win32":
     try:
@@ -193,11 +235,11 @@ class SupabaseRestClient:
             )
             resp.raise_for_status()
 
-    async def count(self, table: str) -> int:
+    async def count(self, table: str, select_col: str = "id") -> int:
         headers = {**self.headers, "Prefer": "count=exact", "Range": "0-0"}
         async with httpx.AsyncClient(timeout=15.0) as http_client:
             resp = await http_client.get(
-                f"{self.base_url}/rest/v1/{table}?select=id",
+                f"{self.base_url}/rest/v1/{table}?select={select_col}",
                 headers=headers,
             )
             if resp.status_code not in (200, 206, 416):
@@ -229,6 +271,12 @@ async def _index_to_supabase(db_title: str, message_id: int, file_size: int) -> 
         }
         await supabase_client.insert("media", db_entry)
         logger.info(f"Indexed to Supabase: {db_title[:60]} (Msg ID: {message_id})")
+    except httpx.HTTPStatusError as db_err:
+        detail = (db_err.response.text or "").strip()
+        hint = ""
+        if db_err.response.status_code == 401 and "42501" in detail:
+            hint = " (RLS blocked anon INSERT on 'media'; run supabase_media_rls.sql in Supabase SQL Editor or set SUPABASE_KEY to service_role)"
+        logger.warning(f"Supabase auto-index error ({db_err.response.status_code}){hint}: {detail or db_err}")
     except Exception as db_err:
         logger.warning(f"Supabase auto-index error: {db_err}")
 
@@ -261,6 +309,7 @@ DB_ACTIVE_TASKS = BoundedDict(500)
 _RECENTLY_FINISHED_TASKS = BoundedDict(100)
 LAST_TASK_INFO = BoundedDict(500)
 ADMIN_NAMES_CACHE = BoundedDict(500)
+ACTIVE_USERS = BoundedDict(100)
 TASK_QUEUE: list[dict] = []
 _BG_DB_TASKS: set[asyncio.Task] = set()
 _QUEUE_LOCK: asyncio.Lock | None = None
@@ -360,10 +409,40 @@ async def _resolve_forum_dest(event) -> int:
             return cid
     return STORAGE_CHANNEL_ID
 
+def _extract_sender_label(sender, fallback_id: int) -> str:
+    if sender is None:
+        return str(fallback_id)
+    first = (getattr(sender, "first_name", None) or "").strip()
+    last = (getattr(sender, "last_name", None) or "").strip()
+    username = (getattr(sender, "username", None) or "").strip()
+    full_name = f"{first} {last}".strip()
+    if full_name and username:
+        return f"{full_name} (@{username})"
+    if username:
+        return f"@{username}"
+    if full_name:
+        return full_name
+    return str(fallback_id)
+
+
+def _record_active_user(user_id: int | None, label: str | None = None, sender=None) -> str:
+    if user_id is None or (BOT_USER_ID is not None and user_id == BOT_USER_ID):
+        return ""
+    resolved = label or ADMIN_NAMES_CACHE.get(user_id)
+    if (not resolved or resolved == str(user_id)) and sender is not None:
+        resolved = _extract_sender_label(sender, user_id)
+    resolved = resolved or str(user_id)
+    if resolved != str(user_id):
+        ADMIN_NAMES_CACHE[user_id] = resolved
+    ACTIVE_USERS[user_id] = {"name": resolved, "last_seen": time.time()}
+    return resolved
+
+
 async def _resolve_admin_label(event, user_id: int) -> str:
     """Resolve a human-readable label for the admin who started a task."""
     cached = ADMIN_NAMES_CACHE.get(user_id)
     if cached:
+        _record_active_user(user_id, cached)
         return cached
     sender = getattr(event, "sender", None)
     if sender is None and hasattr(event, "get_sender"):
@@ -377,21 +456,37 @@ async def _resolve_admin_label(event, user_id: int) -> str:
         except Exception:
             sender = None
     if sender is not None:
-        first = (getattr(sender, "first_name", None) or "").strip()
-        last = (getattr(sender, "last_name", None) or "").strip()
-        username = (getattr(sender, "username", None) or "").strip()
-        full_name = f"{first} {last}".strip()
-        if full_name and username:
-            label = f"{full_name} (@{username})"
-        elif username:
-            label = f"@{username}"
-        elif full_name:
-            label = full_name
-        else:
-            label = str(user_id)
-        ADMIN_NAMES_CACHE[user_id] = label
-        return label
-    return str(user_id)
+        label = _extract_sender_label(sender, user_id)
+        return _record_active_user(user_id, label, sender=sender)
+    return _record_active_user(user_id, str(user_id))
+
+
+async def _warm_admin_names(live_tasks: list[dict] | None = None) -> None:
+    if not client.is_connected():
+        return
+    uids: list[int] = []
+    for t in (live_tasks or []):
+        uid = t.get("user_id")
+        if isinstance(uid, int) and uid not in uids:
+            uids.append(uid)
+    for j in TASK_QUEUE:
+        uid = j.get("user_id")
+        if isinstance(uid, int) and uid not in uids:
+            uids.append(uid)
+    for uid in list(ACTIVE_USERS.keys()) + list(ADMIN_IDS):
+        if isinstance(uid, int) and uid not in uids:
+            uids.append(uid)
+    for uid in uids:
+        if BOT_USER_ID is not None and uid == BOT_USER_ID:
+            continue
+        if ADMIN_NAMES_CACHE.get(uid):
+            continue
+        try:
+            entity = await client.get_entity(uid)
+            if entity is not None:
+                _record_active_user(uid, sender=entity)
+        except Exception:
+            pass
 
 def _format_admin_display(user_id, admin_label: str) -> str:
     if admin_label and str(admin_label) != str(user_id):
@@ -477,18 +572,36 @@ def _extract_current_file(info: dict) -> str:
     return str(info.get("current_file") or "")
 
 def _get_admins_summary(live_tasks: list[dict]) -> str:
+    running_uids = {t.get("user_id") for t in live_tasks if t.get("user_id") is not None}
+    queued_uids = {j.get("user_id") for j in TASK_QUEUE if j.get("user_id") is not None}
     seen: dict[int | str, str] = {}
+
+    def _add(uid, raw_label: str | None = None) -> None:
+        if uid is None or (BOT_USER_ID is not None and uid == BOT_USER_ID):
+            return
+        if uid in seen:
+            return
+        active_entry = ACTIVE_USERS.get(uid) or {}
+        name = raw_label or ADMIN_NAMES_CACHE.get(uid) or active_entry.get("name") or str(uid)
+        disp = _format_admin_display(uid, name)
+        if uid in running_uids and uid in queued_uids:
+            prefix = "🚀🕒 "
+        elif uid in running_uids:
+            prefix = "🚀 "
+        elif uid in queued_uids:
+            prefix = "🕒 "
+        else:
+            prefix = ""
+        seen[uid] = f"{prefix}{disp}"
+
     for t in live_tasks:
-        uid = t.get("user_id")
-        if uid is not None:
-            seen[uid] = _format_admin_display(uid, t.get("admin") or ADMIN_NAMES_CACHE.get(uid) or str(uid))
+        _add(t.get("user_id"), t.get("admin"))
     for j in TASK_QUEUE:
-        uid = j.get("user_id")
-        if uid is not None and uid not in seen:
-            seen[uid] = _format_admin_display(uid, j.get("admin") or ADMIN_NAMES_CACHE.get(uid) or str(uid))
+        _add(j.get("user_id"), j.get("admin"))
+    for uid in list(ACTIVE_USERS.keys()):
+        _add(uid)
     for uid in ADMIN_IDS:
-        if uid not in seen:
-            seen[uid] = _format_admin_display(uid, ADMIN_NAMES_CACHE.get(uid) or str(uid))
+        _add(uid)
     return ", ".join(seen.values()) if seen else "Open"
 
 def _format_job_items(job: dict) -> str:
@@ -602,6 +715,7 @@ async def _build_status_view(header: str = "📡 <b>Bot & Task Status</b>", refr
     await _refresh_queue_from_db()
     total_idx = await _get_supabase_media_count()
     live_tasks = _get_live_active_tasks()
+    await _warm_admin_names(live_tasks)
     task_lines, active_count, total_left, total_queued = _build_active_tasks_block()
     queued_job_lines = _build_queued_tasks_block(limit=5)
     mode_label = "⚡ RAM Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk Queue"
@@ -638,9 +752,190 @@ async def _build_status_view(header: str = "📡 <b>Bot & Task Status</b>", refr
     action_row = []
     if live_tasks and live_tasks[0].get("task_id"):
         action_row.append(Button.inline("🛑 Cancel Running", f"cancel_active:{live_tasks[0]['task_id']}".encode()))
+    action_row.append(Button.inline("📜 Logs", b"logs_view:ALL"))
+    action_row.append(Button.inline("🔁 Restart", b"restart_prompt"))
     action_row.append(Button.inline("🏠 Main Menu", b"main_menu"))
     buttons.append(action_row)
     return "\n".join(lines), buttons
+
+
+def _read_log_lines(level_filter: str = "ALL", limit: int = 25) -> tuple[list[str], str]:
+    norm = "WARN" if str(level_filter).upper() == "WARN" else "ALL"
+    if _LOG_BUFFER:
+        entries = list(_LOG_BUFFER)
+        if norm == "WARN":
+            lines = [msg for lvl, msg in entries if lvl >= logging.WARNING]
+        else:
+            lines = [msg for _, msg in entries]
+        return lines[-limit:], "Live Memory"
+    if LOG_FILE.exists():
+        try:
+            raw_lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            if norm == "WARN":
+                raw_lines = [
+                    ln for ln in raw_lines
+                    if any(tag in ln for tag in (" - WARNING - ", " - ERROR - ", " - CRITICAL - "))
+                ]
+            return raw_lines[-limit:], LOG_FILE.name
+        except OSError as e:
+            return [f"Failed to read {LOG_FILE.name}: {e}"], LOG_FILE.name
+    return [], "Live Memory"
+
+
+def _build_logs_view(level_filter: str = "ALL") -> tuple[str, list]:
+    norm = "WARN" if str(level_filter).upper() == "WARN" else "ALL"
+    lines, source = _read_log_lines(norm, limit=25)
+    mode_label = "⚠️ Warnings &amp; Errors" if norm == "WARN" else "📜 All Logs"
+
+    body_lines: list[str] = []
+    total_chars = 0
+    for line in reversed(lines):
+        trimmed = line if len(line) <= 240 else line[:237] + "..."
+        if total_chars + len(trimmed) + 1 > 3000:
+            break
+        body_lines.append(trimmed)
+        total_chars += len(trimmed) + 1
+    body_lines.reverse()
+
+    body = _esc("\n".join(body_lines)) if body_lines else "<i>No matching log entries recorded yet.</i>"
+    pre_block = f"<pre>{body}</pre>" if body_lines else body
+
+    text = (
+        f"📜 <b>Bot Logs</b> ({mode_label})\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Source:</b> <code>{_esc(source)}</code>  ·  <b>Showing:</b> <code>{len(body_lines)}</code> line(s)\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{pre_block}"
+    )
+    buttons = [
+        [
+            Button.inline("📜 All", b"logs_view:ALL"),
+            Button.inline("⚠️ Warn/Err", b"logs_view:WARN"),
+            Button.inline("🔄 Refresh", f"logs_view:{norm}".encode()),
+        ],
+        [
+            Button.inline("📥 Download bot.log", b"logs_file"),
+            Button.inline("🏠 Main Menu", b"main_menu"),
+        ],
+    ]
+    return text, buttons
+
+
+def _build_restart_prompt() -> tuple[str, list]:
+    live_tasks = _get_live_active_tasks()
+    active_count = len(live_tasks)
+    queued_count = len(TASK_QUEUE)
+    lines = [
+        "🔁 <b>Restart Bot?</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        "This will disconnect Telegram, reload <code>.env</code> and code, and start fresh.",
+    ]
+    if active_count or queued_count:
+        lines.append(
+            f"⚠️ <b>Current Workload:</b> <code>{active_count}</code> active (will be cancelled) · "
+            f"<code>{queued_count}</code> queued (saved &amp; auto-resumed)"
+        )
+    buttons = [
+        [
+            Button.inline("✅ Confirm Restart", b"restart_confirm"),
+            Button.inline("❌ Cancel", b"main_menu"),
+        ]
+    ]
+    return "\n".join(lines), buttons
+
+
+async def _perform_bot_restart(event) -> None:
+    global _RESTART_REQUESTED
+    _RESTART_REQUESTED = True
+    logger.warning(f"Bot restart requested by admin {getattr(event, 'sender_id', '?')}")
+
+    for info in list(ACTIVE_TASKS.values()):
+        t = info.get("task")
+        if t and not t.done():
+            t.cancel()
+    for t in list(RUNNING_TASKS.values()):
+        if t and not t.done():
+            t.cancel()
+    await asyncio.sleep(0)
+    _save_queue_to_local_file()
+
+    chat_id = getattr(event, "chat_id", None) or getattr(event, "sender_id", None)
+    msg_id = getattr(event, "message_id", None)
+    try:
+        edited = await event.edit(
+            "🔁 <b>Restarting bot...</b>\n<i>Back online in a few seconds.</i>",
+            parse_mode='html',
+        )
+        if msg_id is None and edited is not None:
+            msg_id = getattr(edited, "id", None)
+    except Exception:
+        try:
+            sent = await event.respond(
+                "🔁 <b>Restarting bot...</b>\n<i>Back online in a few seconds.</i>",
+                parse_mode='html',
+            )
+            if msg_id is None and sent is not None:
+                msg_id = getattr(sent, "id", None)
+        except Exception:
+            pass
+
+    if chat_id is not None:
+        try:
+            RESTART_MARKER_FILE.write_text(
+                json.dumps({"chat_id": int(chat_id), "msg_id": msg_id}),
+                encoding="utf-8",
+            )
+        except OSError as e:
+            logger.warning(f"Failed to write restart marker: {e}")
+
+    for h in logging.getLogger().handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
+
+    await client.disconnect()
+
+
+async def _notify_post_restart() -> None:
+    if not RESTART_MARKER_FILE.exists():
+        return
+    try:
+        data = json.loads(RESTART_MARKER_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    finally:
+        RESTART_MARKER_FILE.unlink(missing_ok=True)
+
+    chat_id = data.get("chat_id")
+    msg_id = data.get("msg_id")
+    if not chat_id:
+        return
+    text = "✅ <b>Bot restarted and online!</b>"
+    try:
+        if msg_id:
+            await client.edit_message(int(chat_id), int(msg_id), text, parse_mode='html')
+        else:
+            await client.send_message(int(chat_id), text, parse_mode='html')
+    except Exception:
+        try:
+            await client.send_message(int(chat_id), text, parse_mode='html')
+        except Exception as e:
+            logger.debug(f"Could not send post-restart notice: {e}")
+
+
+def _exec_restart() -> None:
+    script = str(Path(__file__).resolve())
+    args = [sys.executable, script, *sys.argv[1:]]
+    for h in logging.getLogger().handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        subprocess.Popen(args)
+        return
+    os.execv(sys.executable, args)
 
 def _build_queue_view(page: int = 0) -> tuple[str, list]:
     live_tasks = _get_live_active_tasks()
@@ -1216,7 +1511,6 @@ async def enqueue_download_task(
     topic_title: str | None = None,
 ) -> tuple[bool, int, dict]:
     """Start a download task immediately if a slot is free, or persist it to the shared queue."""
-    await _refresh_queue_from_db()
     user_id = event.sender_id
     chat_id = getattr(event, "chat_id", None) or user_id
     dest = target_channel_id if target_channel_id is not None else STORAGE_CHANNEL_ID
@@ -1241,14 +1535,17 @@ async def enqueue_download_task(
         "topic_title": resolved_topic_title,
         "queued_at": time.time(),
     }
-    if len(_get_live_active_tasks()) < MAX_CONCURRENT_TASKS and not TASK_QUEUE:
-        _launch_job(job)
-        await _sync_active_task_to_db(ACTIVE_TASKS[job["queue_id"]])
-        return False, 0, job
-    TASK_QUEUE.append(job)
-    pos = len(TASK_QUEUE)
-    await _persist_queued_job_to_db(job, pos)
-    return True, pos, job
+    async with _get_queue_lock():
+        await _refresh_queue_from_db_locked()
+        if len(_get_live_active_tasks()) < MAX_CONCURRENT_TASKS and not TASK_QUEUE:
+            _launch_job(job)
+            await _sync_active_task_to_db(ACTIVE_TASKS[job["queue_id"]])
+            return False, 0, job
+        TASK_QUEUE.append(job)
+        pos = len(TASK_QUEUE)
+        _save_queue_to_local_file()
+        await _upsert_queue_rows_to_supabase(_job_to_supabase_row(job, pos), action="enqueue")
+        return True, pos, job
 
 def is_admin(user_id):
     if BOT_USER_ID is not None and user_id == BOT_USER_ID:
@@ -1264,6 +1561,7 @@ async def check_admin_or_notify(event):
     if getattr(event, "out", False) or (BOT_USER_ID is not None and event.sender_id == BOT_USER_ID):
         return False
     if is_admin(event.sender_id):
+        _record_active_user(event.sender_id, sender=getattr(event, "sender", None))
         return True
     await event.respond(
         f"⛔ <b>Access Restricted</b>\n\n"
@@ -1432,15 +1730,29 @@ async def _fetch_supabase_topic_row(cid: int, tid: int) -> dict | None:
     return None
 
 
+async def _get_forum_topics_count() -> int:
+    if supabase_client:
+        try:
+            cnt = await supabase_client.count(FORUM_TOPICS_TABLE, select_col="topic_id")
+            _reset_supabase_topic_warning()
+            return cnt
+        except Exception as e:
+            _log_supabase_topic_error("count", e)
+    return sum(len(v) for v in load_forum_topics().values() if isinstance(v, dict))
+
+
 async def get_forum_topic_title(chat_id, topic_id) -> str:
     if not chat_id or not topic_id:
         return ""
     cid, tid = int(chat_id), int(topic_id)
+    if supabase_client:
+        fetched = await _fetch_supabase_topic_row(cid, tid)
+        if fetched and fetched.get("title"):
+            return fetched["title"]
     stored = load_forum_topics().get(str(cid), {}).get(str(tid))
     if stored and stored.get("title"):
         return stored["title"]
-    fetched = await _fetch_supabase_topic_row(cid, tid)
-    return fetched["title"] if fetched else f"Topic #{tid}"
+    return f"Topic #{tid}"
 
 
 async def save_forum_topic(chat_id, topic_id, title, closed: bool = False, overwrite: bool = True):
@@ -1528,33 +1840,124 @@ async def sync_forum_topics_to_supabase(chat_id=None) -> int:
     return 0
 
 
-async def discover_topics_from_chat(chat_id):
+async def _resolve_topic_title_from_telegram(chat_id: int, topic_id: int) -> tuple[str | None, bool]:
+    """Fetch the root topic service message from Telegram to recover its real title and closed status."""
+    try:
+        msgs = await client.get_messages(int(chat_id), ids=[int(topic_id)])
+        m = msgs[0] if msgs else None
+        if m:
+            act = getattr(m, 'action', None)
+            if isinstance(act, types.MessageActionTopicCreate) and getattr(act, 'title', None):
+                return str(act.title).strip(), False
+            if isinstance(act, types.MessageActionTopicEdit) and getattr(act, 'title', None):
+                return str(act.title).strip(), bool(getattr(act, 'closed', False))
+    except Exception as e:
+        logger.debug(f"Could not resolve topic #{topic_id} title from Telegram chat {chat_id}: {e}")
+    return None, False
+
+
+async def _find_chat_max_message_id(cid: int) -> int:
+    """Locate the highest existing message ID in a forum group using batched get_messages probes."""
+    probes = [1, 100, 300, 600, 1000, 1500, 2000, 3000, 5000, 8000, 12000, 20000, 35000, 50000]
+    msgs = await client.get_messages(cid, ids=probes)
+    lo = 0
+    hi = 0
+    for pid, msg in zip(probes, msgs or ()):
+        if msg is not None:
+            lo = pid
+        elif hi == 0:
+            hi = pid
+            break
+    if lo == 0:
+        return 60
+    while hi == 0:
+        nxt = lo + 15000
+        res = await client.get_messages(cid, ids=[nxt])
+        if res and res[0] is not None:
+            lo = nxt
+            if lo >= 200000:
+                return lo
+        else:
+            hi = nxt
+    while hi - lo > 200:
+        mid = (lo + hi) // 2
+        res = await client.get_messages(cid, ids=[mid])
+        if res and res[0] is not None:
+            lo = mid
+        else:
+            hi = mid
+    return max(lo, min(hi, lo + 200))
+
+
+async def discover_topics_from_chat(chat_id, start_id: int = 1):
     """
-    Attempts to discover topic creation messages from recent message IDs in the group.
-    In Telegram forum supergroups, topic creation emits a message with MessageActionTopicCreate.
+    Scan message IDs in a Telegram forum group to discover all topics and their real titles
+    (including edits/closures), then persist them to local cache and Supabase.
     """
     if not chat_id:
         return []
-    discovered = []
+    discovered_map: dict[int, dict] = {}
     try:
         cid = int(chat_id)
-        ids_to_check = list(range(1, 60))
-        msgs = await client.get_messages(cid, ids=ids_to_check)
-        for m in msgs:
-            if not m:
-                continue
-            action = getattr(m, 'action', None)
-            if isinstance(action, types.MessageActionTopicCreate):
-                await save_forum_topic(cid, m.id, action.title)
-                discovered.append({'id': m.id, 'title': action.title})
-            elif getattr(m, 'reply_to', None) and getattr(m.reply_to, 'forum_topic', False):
-                top_id = getattr(m.reply_to, 'reply_to_top_id', None) or getattr(m.reply_to, 'reply_to_msg_id', None)
-                if top_id:
-                    await save_forum_topic(cid, top_id, f"Topic #{top_id}", overwrite=False)
-                    discovered.append({'id': top_id, 'title': f"Topic #{top_id}"})
+        max_id = await _find_chat_max_message_id(cid)
+        scan_start = max(1, int(start_id))
+        if scan_start > max_id:
+            return []
+
+        for batch_start in range(scan_start, max_id + 1, 200):
+            batch_end = min(max_id + 1, batch_start + 200)
+            msgs = await client.get_messages(cid, ids=list(range(batch_start, batch_end)))
+            for m in (msgs or ()):
+                if not m:
+                    continue
+                action = getattr(m, 'action', None)
+                if isinstance(action, types.MessageActionTopicCreate):
+                    title = (getattr(action, 'title', None) or '').strip() or f"Topic #{m.id}"
+                    discovered_map[int(m.id)] = {'id': int(m.id), 'title': title, 'closed': False}
+                elif isinstance(action, types.MessageActionTopicEdit):
+                    rt = getattr(m, 'reply_to', None)
+                    top_id = (
+                        getattr(rt, 'reply_to_top_id', None) or getattr(rt, 'reply_to_msg_id', None)
+                    ) if rt else None
+                    tid = int(top_id or m.id)
+                    entry = discovered_map.setdefault(tid, {'id': tid, 'title': f"Topic #{tid}", 'closed': False})
+                    if getattr(action, 'title', None):
+                        entry['title'] = str(action.title).strip()
+                    if getattr(action, 'closed', None) is not None:
+                        entry['closed'] = bool(action.closed)
+                elif getattr(m, 'reply_to', None) and getattr(m.reply_to, 'forum_topic', False):
+                    top_id = getattr(m.reply_to, 'reply_to_top_id', None) or getattr(m.reply_to, 'reply_to_msg_id', None)
+                    if top_id:
+                        tid = int(top_id)
+                        if tid not in discovered_map:
+                            discovered_map[tid] = {'id': tid, 'title': f"Topic #{tid}", 'closed': False}
+
+        # Resolve any leftover placeholder titles directly from their root message
+        for tid, entry in list(discovered_map.items()):
+            if entry['title'] == f"Topic #{tid}":
+                real_title, is_closed = await _resolve_topic_title_from_telegram(cid, tid)
+                if real_title:
+                    entry['title'] = real_title
+                    entry['closed'] = is_closed
+
+        discovered = sorted(discovered_map.values(), key=lambda x: x['id'], reverse=True)
+        if discovered:
+            now_ts = int(time.time())
+            _cache_forum_topics_locally(cid, discovered, overwrite=True)
+            await _upsert_topics_to_supabase(
+                [
+                    _topic_to_supabase_row(
+                        cid, t['id'], t['title'], closed=t.get('closed', False), updated_at=now_ts
+                    )
+                    for t in discovered
+                ],
+                action="discover",
+                ignore_duplicates=False,
+            )
+        return discovered
     except Exception as e:
         logger.debug(f"Topic discovery scan error for {chat_id}: {e}")
-    return discovered
+    return []
 
 async def get_forum_topics_list(chat_id, limit=40):
     if not chat_id:
@@ -1596,8 +1999,8 @@ async def get_forum_topics_list(chat_id, limit=40):
         # Standard Telegram restriction: Bots are not allowed to call GetForumTopicsRequest
         logger.debug(f"MTProto GetForumTopicsRequest unavailable for bot on {chat_id}: {e}")
 
-    # 2. Check Supabase, then local persistent store
-    local_stored = load_forum_topics().get(cid_str, {})
+    # 2. Check Supabase DB first (authoritative), falling back to local file only if DB is unavailable
+    db_ok = False
     if supabase_client:
         try:
             rows = await supabase_client.select(
@@ -1610,18 +2013,23 @@ async def get_forum_topics_list(chat_id, limit=40):
                 },
             )
             _reset_supabase_topic_warning()
+            db_ok = True
             if rows:
                 topics = [_supabase_row_to_topic(r) for r in rows if r.get("topic_id") is not None]
                 _cache_forum_topics_locally(cid, topics, overwrite=True)
                 return [{"id": t["id"], "title": t["title"], "closed": t["closed"]} for t in topics[:limit]]
-            elif local_stored:
-                await sync_forum_topics_to_supabase(cid)
         except Exception as e:
             _log_supabase_topic_error("list", e)
 
-    all_stored = local_stored
+    if db_ok:
+        discovered = await discover_topics_from_chat(cid)
+        if discovered:
+            return discovered[:limit]
+        return []
+
+    all_stored = load_forum_topics().get(cid_str, {})
     if not all_stored:
-        # Try active discovery from recent group messages
+        # Try active discovery from group messages
         await discover_topics_from_chat(cid)
         all_stored = load_forum_topics().get(cid_str, {})
 
@@ -1920,8 +2328,19 @@ async def _fetch_fallback_thumbnail(vid: dict, thumb_path: Path) -> bool:
         raw_thumb.unlink(missing_ok=True)
     return False
 
-async def generate_stream_thumbnail_and_metadata(url: str, headers: dict, thumb_path: Path, file_size: int = 0) -> tuple[dict, bool]:
+async def generate_stream_thumbnail_and_metadata(
+    url: str,
+    headers: dict,
+    thumb_path: Path,
+    file_size: int = 0,
+    vid: dict | None = None,
+) -> tuple[dict, bool]:
     meta = {'duration': 0, 'width': 0, 'height': 0}
+    if vid and vid.get("duration"):
+        try:
+            meta['duration'] = max(0, int(vid["duration"]))
+        except (TypeError, ValueError):
+            pass
     resolved_thumb = Path(thumb_path).resolve()
     ok, out = await _run_ffmpeg_thumbnail(url, resolved_thumb, seek="00:00:05.000", headers=headers, timeout=20.0)
     if out:
@@ -1941,12 +2360,15 @@ async def generate_stream_thumbnail_and_metadata(url: str, headers: dict, thumb_
         ok, _ = await _run_ffmpeg_thumbnail(url, resolved_thumb, seek=fallback_seek, headers=headers, timeout=15.0)
 
     has_thumb = ok and resolved_thumb.exists() and resolved_thumb.stat().st_size > 0
+    if not has_thumb and vid:
+        has_thumb = await _fetch_fallback_thumbnail(vid, resolved_thumb)
 
     if not has_thumb or meta['duration'] == 0:
+        probe_limit = min(STREAM_PROBE_BYTES, 4 * 1024 * 1024)
         chunk_path = resolved_thumb.with_suffix('.part.mp4')
         try:
             chunk_headers = dict(headers or {})
-            chunk_headers["Range"] = f"bytes=0-{STREAM_PROBE_BYTES - 1}"
+            chunk_headers["Range"] = f"bytes=0-{probe_limit - 1}"
             async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as hclient:
                 written = 0
                 async with hclient.stream("GET", url, headers=chunk_headers) as r:
@@ -1955,19 +2377,19 @@ async def generate_stream_thumbnail_and_metadata(url: str, headers: dict, thumb_
                             async for chunk in r.aiter_bytes(65536):
                                 cf.write(chunk)
                                 written += len(chunk)
-                                if written >= STREAM_PROBE_BYTES:
+                                if written >= probe_limit:
                                     break
                 if written > 1024:
                     if not has_thumb:
                         has_thumb = await generate_thumbnail(chunk_path, resolved_thumb, duration=meta['duration'])
                     if meta['duration'] == 0 or not meta['width']:
-                        part_meta = get_video_metadata(chunk_path)
+                        part_meta = await asyncio.to_thread(get_video_metadata, chunk_path)
                         if meta['duration'] == 0 and part_meta['duration'] > 0:
                             meta['duration'] = part_meta['duration']
                         if not meta['width']:
                             meta['width'], meta['height'] = part_meta['width'], part_meta['height']
 
-                    if meta['duration'] == 0 and file_size > STREAM_PROBE_BYTES + 2097152:
+                    if meta['duration'] == 0 and file_size > probe_limit + 2097152:
                         tail_headers = dict(headers or {})
                         tail_headers["Range"] = f"bytes={file_size - 2097152}-{file_size - 1}"
                         tail_path = resolved_thumb.with_suffix('.tail.mp4')
@@ -1980,7 +2402,7 @@ async def generate_stream_thumbnail_and_metadata(url: str, headers: dict, thumb_
                                             tf.write(chunk)
                                             tail_written += len(chunk)
                             if tail_written > 1024:
-                                tail_meta = get_video_metadata(tail_path)
+                                tail_meta = await asyncio.to_thread(get_video_metadata, tail_path)
                                 if tail_meta['duration'] > 0:
                                     meta['duration'] = tail_meta['duration']
                         finally:
@@ -2309,7 +2731,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                         state["active_uploads"][vid['name']] = get_progress_bar(current, total)
                         last_pbar_time[0] = time.time()
 
-                metadata = get_video_metadata(filepath)
+                metadata = await asyncio.to_thread(get_video_metadata, filepath)
                 thumb_path = filepath.with_name(f"{filepath.stem}_{uuid.uuid4().hex[:8]}.jpg")
                 has_thumb = await generate_thumbnail(filepath, thumb_path, duration=metadata.get('duration', 0))
                 if not has_thumb:
@@ -2417,12 +2839,16 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
 
                 state["active_uploads"][vid_name] = "<code>[Probing Stream...] ⚙️</code>"
                 thumb_path = temp_dir / f"{vid['id']}_{uuid.uuid4().hex[:8]}_thumb.jpg"
-                meta, has_thumb = await generate_stream_thumbnail_and_metadata(stream_url, stream_headers, thumb_path, file_size=file_size)
+                (meta, has_thumb), ai_meta = await asyncio.gather(
+                    generate_stream_thumbnail_and_metadata(
+                        stream_url, stream_headers, thumb_path, file_size=file_size, vid=vid
+                    ),
+                    generate_ai_caption(vid, service, cur_user_id),
+                )
 
                 if not has_thumb:
                     has_thumb = await _fetch_fallback_thumbnail(vid, thumb_path)
 
-                ai_meta = await generate_ai_caption(vid, service, cur_user_id)
                 rich_caption = ai_meta["rich_caption"]
                 db_title = ai_meta["db_title"]
                 clean_name = ai_meta.get("file_name") or stream_filename
@@ -2458,7 +2884,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                         if attempt == MAX_UPLOAD_RETRIES:
                             logger.warning(f"Stream upload failed for {vid_name} after {MAX_UPLOAD_RETRIES} attempts: {e}. Falling back to disk pipeline...")
                             state["active_uploads"].pop(vid_name, None)
-                            await disk_pipeline_worker(vid, pos)
+                            await disk_pipeline_worker(dict(orig_vid), pos)
                             return
                         logger.warning(f"Stream attempt {attempt} failed for {vid_name}: {e}. Retrying in {RETRY_DELAY}s...")
                         await asyncio.sleep(RETRY_DELAY)
@@ -2549,7 +2975,7 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                                 state["active_uploads"][vid['name']] = get_progress_bar(current, total)
                                 last_pbar_time[0] = time.time()
 
-                        metadata = get_video_metadata(filepath)
+                        metadata = await asyncio.to_thread(get_video_metadata, filepath)
                         thumb_path = filepath.with_name(f"{filepath.stem}_{uuid.uuid4().hex[:8]}.jpg")
                         has_thumb = await generate_thumbnail(filepath, thumb_path, duration=metadata.get('duration', 0))
                         if not has_thumb:
@@ -2674,11 +3100,14 @@ async def start_handler(event):
     if not await check_admin_or_notify(event):
         return
 
+    await _resolve_admin_label(event, event.sender_id)
     await _refresh_queue_from_db()
+    live_tasks = _get_live_active_tasks()
+    await _warm_admin_names(live_tasks)
     task_lines, active_count, total_left, total_queued = _build_active_tasks_block()
     queued_job_lines = _build_queued_tasks_block(limit=3)
     total_idx = await _get_supabase_media_count()
-    topics_count = sum(len(v) for v in load_forum_topics().values() if isinstance(v, dict))
+    topics_count = await _get_forum_topics_count()
     mode_label = "⚡ RAM Stream" if ENABLE_STREAM_UPLOAD else "💾 Disk Queue"
     if active_count and TASK_QUEUE:
         status_line = f"🟡 Busy ({active_count} running · {len(TASK_QUEUE)} queued)"
@@ -2689,8 +3118,10 @@ async def start_handler(event):
     temp_size_mb = 0
     if os.path.exists(DOWNLOAD_DIR):
         try:
-            total_b = sum(f.stat().st_size for f in Path(DOWNLOAD_DIR).glob('**/*') if f.is_file())
-            temp_size_mb = round(total_b / (1024 * 1024), 1)
+            def _calc_dir_mb() -> float:
+                total_b = sum(f.stat().st_size for f in Path(DOWNLOAD_DIR).glob('**/*') if f.is_file())
+                return round(total_b / (1024 * 1024), 1)
+            temp_size_mb = await asyncio.to_thread(_calc_dir_mb)
         except Exception:
             pass
 
@@ -2699,6 +3130,7 @@ async def start_handler(event):
         "━━━━━━━━━━━━━━━━━━━━━━━━",
         "📊 <b>Live Status &amp; Key Info:</b>",
         f"• <b>Status:</b> {status_line}",
+        f"• <b>Active Users:</b> {_get_admins_summary(live_tasks)}",
         f"• <b>Videos Uploaded:</b> <code>{total_idx}</code>",
         f"• <b>Active Tasks:</b> <code>{active_count}</code>  ·  <b>Left:</b> <code>{total_left}</code>  ·  <b>Upcoming Queue:</b> <code>{len(TASK_QUEUE)}</code>",
         f"• <b>Pipeline:</b> {mode_label} (<code>{MTPROTO_CONNECTIONS}</code> MTProto conns)",
@@ -2735,13 +3167,20 @@ async def start_handler(event):
         buttons.append([Button.inline("⏯ Resume Last Task", b"resume_last")])
 
     buttons.append([
+        Button.inline(f"👥 Active ({active_count}) · Queue ({len(TASK_QUEUE)})", b"status_refresh"),
+    ])
+    buttons.append([
         Button.inline("📊 Storage Stats", b"stats_info"),
         Button.inline(f"📋 Queue ({len(TASK_QUEUE)})", b"queue_view:0"),
+        Button.inline("📜 Logs", b"logs_view:ALL"),
     ])
     buttons.append([
         Button.inline("🧹 Clear Temp", b"clear_temp"),
         Button.inline("🔄 Refresh", b"main_menu"),
         Button.inline("❓ Help Guide", b"help"),
+    ])
+    buttons.append([
+        Button.inline("🔁 Restart Bot", b"restart_prompt"),
     ])
 
     # Safe storage channel buttons
@@ -2792,6 +3231,7 @@ async def callback_handler(event):
     if not is_admin(event.sender_id):
         await event.answer("⛔ Unauthorized.", alert=True)
         return
+    _record_active_user(event.sender_id, sender=getattr(event, "sender", None))
 
     data = event.data.decode()
     user_id = event.sender_id
@@ -2846,10 +3286,84 @@ async def callback_handler(event):
         await _edit_callback_msg(event, status_text, buttons=buttons)
         await event.answer("Refreshed")
 
+    elif data.startswith("logs_view:"):
+        level_filter = data.split(":", 1)[1]
+        log_text, buttons = _build_logs_view(level_filter)
+        await _edit_callback_msg(event, log_text, buttons=buttons)
+        await event.answer("Logs updated")
+
+    elif data == "logs_file":
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 0:
+            chat_id = getattr(event, "chat_id", None) or user_id
+            await client.send_file(chat_id, str(LOG_FILE), caption="📜 <b>bot.log</b>", parse_mode='html')
+            await event.answer("Sent bot.log")
+        elif _LOG_BUFFER:
+            snapshot = "\n".join(msg for _, msg in _LOG_BUFFER)
+            tmp_log = Path(DOWNLOAD_DIR) / f"bot_logs_{uuid.uuid4().hex[:6]}.log"
+            try:
+                tmp_log.write_text(snapshot, encoding="utf-8")
+                chat_id = getattr(event, "chat_id", None) or user_id
+                await client.send_file(chat_id, str(tmp_log), caption="📜 <b>Live Bot Logs</b>", parse_mode='html')
+            finally:
+                tmp_log.unlink(missing_ok=True)
+            await event.answer("Sent live logs")
+        else:
+            await event.answer("ℹ️ No logs recorded yet.", alert=True)
+
     elif data == "main_menu":
         USER_STATES.pop(user_id, None)
         await start_handler(event)
         await event.answer()
+
+    elif data == "restart_prompt":
+        text, buttons = _build_restart_prompt()
+        await _edit_callback_msg(event, text, buttons=buttons)
+        await event.answer()
+
+    elif data == "restart_confirm":
+        await event.answer("🔁 Restarting bot...")
+        await _perform_bot_restart(event)
+
+    elif data.startswith("topics_sync:"):
+        try:
+            dest_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await event.answer("Invalid group ID.", alert=True)
+            return
+        await event.answer("🔄 Syncing topics from Telegram...")
+        try:
+            await event.edit(
+                f"⏳ <b>Syncing topics from Telegram for</b> <code>{dest_id}</code>...",
+                parse_mode='html',
+            )
+        except Exception:
+            pass
+        discovered = await discover_topics_from_chat(dest_id)
+        topics = discovered[:50] if discovered else await get_forum_topics_list(dest_id, limit=50)
+        text, buttons = await _build_topics_view(dest_id, topics)
+        await _edit_callback_msg(event, text, buttons=buttons)
+
+    elif data.startswith("topics_picker_sync:"):
+        if user_id not in USER_STATES:
+            await event.answer("Session expired. Please start again.", alert=True)
+            return
+        try:
+            dest_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await event.answer("Invalid group ID.", alert=True)
+            return
+        await event.answer("🔄 Syncing topics from Telegram...")
+        try:
+            await event.edit(
+                f"⏳ <b>Syncing topics from Telegram for</b> <code>{dest_id}</code>...",
+                parse_mode='html',
+            )
+        except Exception:
+            pass
+        discovered = await discover_topics_from_chat(dest_id)
+        topics = discovered[:50] if discovered else await get_forum_topics_list(dest_id, limit=50)
+        text, buttons = _build_topic_picker_view(dest_id, topics, page_num=0)
+        await _edit_callback_msg(event, text, buttons=buttons)
 
     elif data == "help":
         help_text = (
@@ -2858,8 +3372,12 @@ async def callback_handler(event):
             "<b>Commands:</b>\n"
             "• /start - 🚀 Open main menu\n"
             "• /download [url] - 📥 Quick download\n"
-            "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
+            "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
+        "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
+        "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
+        "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
             "• /bunkr [url] - ⚡ Quick Bunkr scraper\n"
+            "• /logs - 📜 View recent bot logs\n"
             "• /help - ❓ Show this guide\n\n"
             "<b>Interactive Flow:</b>\n"
             "1. Click 'New Download' or paste link\n"
@@ -3271,11 +3789,13 @@ async def callback_handler(event):
                 "⚠️ <b>No Topics Found in this Group</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"No saved topics yet for group <code>{dest_id}</code>.\n\n"
+                "• Tap <b>🔄 Sync from Telegram</b> to scan the group for all topics.\n"
                 "• Tap <b>➕ Create New Topic</b> to have the bot create one.\n"
                 "• Tap <b>🔢 Enter Topic ID</b> to enter an existing topic ID.\n"
                 "• Or run <code>/addtopic &lt;id&gt; &lt;name&gt;</code>.",
                 parse_mode='html',
                 buttons=[
+                    [Button.inline("🔄 Sync from Telegram", f"topics_picker_sync:{dest_id}".encode())],
                     [Button.inline("➕ Create New Topic", b"topic_create")],
                     [Button.inline("🔢 Enter Topic ID Manually", b"topic_manual")],
                     [Button.inline("💬 General / Main Chat", b"topic_general")],
@@ -3285,38 +3805,7 @@ async def callback_handler(event):
             await event.answer()
             return
 
-        page_size = 5
-        start_idx = page_num * page_size
-        end_idx = min(len(topics), start_idx + page_size)
-        cur_topics = topics[start_idx:end_idx]
-
-        buttons = []
-        for t in cur_topics:
-            title_disp = (t['title'][:22] + "...") if len(t['title']) > 22 else t['title']
-            buttons.append([Button.inline(f"📑 {title_disp}", f"top_pick:{t['id']}".encode())])
-
-        nav_row = []
-        if page_num > 0:
-            nav_row.append(Button.inline("⬅️ Prev", f"topic_existing_{page_num - 1}".encode()))
-        if end_idx < len(topics):
-            nav_row.append(Button.inline("Next ➡️", f"topic_existing_{page_num + 1}".encode()))
-        if nav_row:
-            buttons.append(nav_row)
-
-        buttons.append([
-            Button.inline("➕ Create New", b"topic_create"),
-            Button.inline("🔢 Manual ID", b"topic_manual")
-        ])
-        buttons.append([
-            Button.inline("💬 General", b"topic_general"),
-            Button.inline("❌ Cancel", b"cancel_flow")
-        ])
-
-        text = (
-            f"📑 <b>Select Topic ({start_idx + 1}-{end_idx} of {len(topics)}):</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Click a topic to upload into it:"
-        )
+        text, buttons = _build_topic_picker_view(dest_id, topics, page_num=page_num)
         await event.edit(text, parse_mode='html', buttons=buttons)
         await event.answer()
 
@@ -3706,6 +4195,40 @@ async def download_handler(event):
     )
 
 
+@client.on(events.NewMessage(incoming=True, pattern=r"^/gofile(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+async def gofile_command_handler(event):
+    await _dispatch_url_command(
+        event,
+        event.pattern_match.group(1),
+        event.pattern_match.group(2),
+        "📦 <b>Gofile Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape public Gofile folders &amp; videos (including multi-page folders) via Scrapling!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/gofile https://gofile.io/d/KV9cYA</code>\n"
+        "• <code>/gofile https://gofile.io/d/KV9cYA 1-2</code>\n\n"
+        "Or simply paste any Gofile link directly into this chat!",
+    )
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/pornhub(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+async def pornhub_command_handler(event):
+    await _dispatch_url_command(
+        event,
+        event.pattern_match.group(1),
+        event.pattern_match.group(2),
+        "🔥 <b>PornHub Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape Models, Pornstars, Channels, Playlists & Videos from PornHub!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/pornhub https://www.pornhub.org/model/sweetfantassy</code>\n"
+        "• <code>/pornhub https://www.pornhub.org/model/sweetfantassy 1-2</code>\n"
+        "• <code>/pornhub https://www.pornhub.org/view_video.php?viewkey=ph...</code>\n"
+        "• <code>/pornhub https://www.pornhub.com/pornstar/name</code>\n\n"
+        "Or simply paste any PornHub link directly into this chat!",
+    )
+
+
 @client.on(events.NewMessage(incoming=True, pattern=r"^/pimpbunny(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def pimpbunny_command_handler(event):
     await _dispatch_url_command(
@@ -3856,6 +4379,16 @@ async def status_command_handler(event):
     await event.respond(status_text, parse_mode='html', buttons=buttons)
 
 
+@client.on(events.NewMessage(incoming=True, pattern=r"^/logs(?:@\S+)?(?:\s+(warn|err|errors|all))?$"))
+async def logs_command_handler(event):
+    if not await check_admin_or_notify(event):
+        return
+    arg = (event.pattern_match.group(1) or "").strip().lower()
+    level_filter = "WARN" if arg in ("warn", "err", "errors") else "ALL"
+    log_text, buttons = _build_logs_view(level_filter)
+    await event.respond(log_text, parse_mode='html', buttons=buttons)
+
+
 @client.on(events.NewMessage(incoming=True, pattern=r"^/queue(?:@\S+)?$"))
 async def queue_command_handler(event):
     if not await check_admin_or_notify(event):
@@ -3963,6 +4496,105 @@ async def deltopic_command_handler(event):
     )
 
 
+async def _build_topics_view(dest_id: int, topics: list[dict] | None = None) -> tuple[str, list]:
+    if topics is None:
+        topics = await get_forum_topics_list(dest_id, limit=50)
+    sync_btn = Button.inline("🔄 Sync from Telegram", f"topics_sync:{dest_id}".encode())
+    if not topics:
+        text = (
+            f"⚠️ <b>No topics found for group <code>{dest_id}</code>.</b>\n\n"
+            "• Tap <b>🔄 Sync from Telegram</b> to scan the group for all topics.\n"
+            "• Use <code>/addtopic &lt;id&gt; &lt;name&gt;</code> to register an existing topic.\n"
+            "• Or use <code>/newtopic &lt;title&gt;</code> to create a new one."
+        )
+        return text, [[sync_btn, Button.inline("🏠 Main Menu", b"main_menu")]]
+
+    chat_name = await get_chat_title_cached(dest_id)
+    clean_id = str(abs(dest_id))
+    if clean_id.startswith("100"):
+        clean_id = clean_id[3:]
+
+    lines = [
+        f"📑 <b>Forum Topics in {_esc(chat_name)} (<code>{dest_id}</code>) · {len(topics)} total:</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    footer = (
+        "\n💡 <i>Commands:</i>\n"
+        "• <code>/addtopic &lt;id&gt; &lt;title&gt;</code> - Register existing topic\n"
+        "• <code>/newtopic &lt;title&gt;</code> - Create new topic\n"
+        "• <code>/deltopic &lt;id&gt;</code> - Remove from list"
+    )
+    char_budget = 3700 - len("\n".join(lines)) - len(footer)
+    shown = 0
+    for t in topics:
+        link = f"https://t.me/c/{clean_id}/{t['id']}"
+        status = "🔒 Closed" if t.get('closed') else "🟢 Active"
+        entry_line = f"• <a href=\"{link}\"><b>{_esc(t['title'])}</b></a> (ID: <code>{t['id']}</code>) - {status}"
+        if char_budget - (len(entry_line) + 1) < 0:
+            lines.append(f"<i>...and {len(topics) - shown} more topic(s).</i>")
+            break
+        lines.append(entry_line)
+        char_budget -= len(entry_line) + 1
+        shown += 1
+
+    text = "\n".join(lines) + "\n" + footer
+    buttons = [[sync_btn, Button.inline("🏠 Main Menu", b"main_menu")]]
+    return text, buttons
+
+
+def _build_topic_picker_view(dest_id: int, topics: list[dict], page_num: int = 0) -> tuple[str, list]:
+    if not topics:
+        return (
+            "⚠️ <b>No Topics Found in this Group</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"No saved topics yet for group <code>{dest_id}</code>.",
+            [
+                [Button.inline("🔄 Sync from Telegram", f"topics_picker_sync:{dest_id}".encode())],
+                [Button.inline("➕ Create New Topic", b"topic_create")],
+                [Button.inline("🔢 Enter Topic ID Manually", b"topic_manual")],
+                [Button.inline("💬 General / Main Chat", b"topic_general")],
+                [Button.inline("🔙 Back", f"dest_topic_pick:{dest_id}".encode())],
+            ],
+        )
+
+    page_size = 5
+    total_pages = max(1, (len(topics) + page_size - 1) // page_size)
+    page_num = max(0, min(page_num, total_pages - 1))
+    start_idx = page_num * page_size
+    end_idx = min(len(topics), start_idx + page_size)
+    cur_topics = topics[start_idx:end_idx]
+
+    buttons = []
+    for t in cur_topics:
+        title_disp = (t['title'][:22] + "...") if len(t['title']) > 22 else t['title']
+        buttons.append([Button.inline(f"📑 {title_disp}", f"top_pick:{t['id']}".encode())])
+
+    nav_row = []
+    if page_num > 0:
+        nav_row.append(Button.inline("⬅️ Prev", f"topic_existing_{page_num - 1}".encode()))
+    if end_idx < len(topics):
+        nav_row.append(Button.inline("Next ➡️", f"topic_existing_{page_num + 1}".encode()))
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append([
+        Button.inline("➕ Create New", b"topic_create"),
+        Button.inline("🔢 Manual ID", b"topic_manual"),
+        Button.inline("🔄 Sync Telegram", f"topics_picker_sync:{dest_id}".encode()),
+    ])
+    buttons.append([
+        Button.inline("💬 General", b"topic_general"),
+        Button.inline("❌ Cancel", b"cancel_flow")
+    ])
+
+    text = (
+        f"📑 <b>Select Topic ({start_idx + 1}-{end_idx} of {len(topics)}):</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Click a topic to upload into it:"
+    )
+    return text, buttons
+
+
 @client.on(events.NewMessage(incoming=True, pattern=r"^/topics(?:@\S+)?$"))
 async def topics_command_handler(event):
     if not await check_admin_or_notify(event):
@@ -3971,39 +4603,9 @@ async def topics_command_handler(event):
 
     status_m = await event.respond(f"⏳ Fetching topics from group <code>{dest_id}</code>...", parse_mode='html')
     try:
-        topics = await get_forum_topics_list(dest_id, limit=30)
-        if not topics:
-            await status_m.edit(
-                f"⚠️ <b>No topics found for group <code>{dest_id}</code>.</b>\n\n"
-                "• Use <code>/addtopic &lt;id&gt; &lt;name&gt;</code> to register an existing topic.\n"
-                "• Or use <code>/newtopic &lt;title&gt;</code> to create a new one.\n"
-                "• Or talk in that topic in the group so the bot auto-registers it!",
-                parse_mode='html'
-            )
-            return
-
-        chat_name = await get_chat_title_cached(dest_id)
-        clean_id = str(abs(dest_id))
-        if clean_id.startswith("100"):
-            clean_id = clean_id[3:]
-
-        text = (
-            f"📑 <b>Forum Topics in {_esc(chat_name)} (<code>{dest_id}</code>):</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        )
-
-        for t in topics:
-            link = f"https://t.me/c/{clean_id}/{t['id']}"
-            status = "🔒 Closed" if t.get('closed') else "🟢 Active"
-            text += f"• <a href=\"{link}\"><b>{_esc(t['title'])}</b></a> (ID: <code>{t['id']}</code>) - {status}\n"
-
-        text += (
-            "\n💡 <i>Commands:</i>\n"
-            "• <code>/addtopic &lt;id&gt; &lt;title&gt;</code> - Register existing topic\n"
-            "• <code>/newtopic &lt;title&gt;</code> - Create new topic\n"
-            "• <code>/deltopic &lt;id&gt;</code> - Remove from list"
-        )
-        await status_m.edit(text, parse_mode='html')
+        topics = await get_forum_topics_list(dest_id, limit=50)
+        text, buttons = await _build_topics_view(dest_id, topics)
+        await status_m.edit(text, parse_mode='html', buttons=buttons)
     except Exception as e:
         await status_m.edit(f"❌ <b>Error fetching topics:</b> <code>{_esc(e)}</code>", parse_mode='html')
 
@@ -4024,7 +4626,11 @@ async def id_command_handler(event):
     if reply_to:
         topic_id = getattr(reply_to, 'reply_to_top_id', None) or getattr(reply_to, 'reply_to_msg_id', None)
         if topic_id and is_group and is_forum:
-            await save_forum_topic(chat_id, topic_id, f"Topic #{topic_id}", overwrite=False)
+            real_title, is_closed = await _resolve_topic_title_from_telegram(chat_id, topic_id)
+            if real_title:
+                await save_forum_topic(chat_id, topic_id, real_title, closed=is_closed, overwrite=True)
+            else:
+                await save_forum_topic(chat_id, topic_id, f"Topic #{topic_id}", overwrite=False)
 
     text = (
         "🆔 <b>Chat & ID Information</b>\n"
@@ -4054,11 +4660,28 @@ async def auto_track_topics_in_groups(event):
         await save_forum_topic(chat_id, event.message.id, action.title)
         logger.info(f"Auto-saved forum topic in {chat_id}: '{action.title}' (ID: {event.message.id})")
     elif isinstance(action, types.MessageActionTopicEdit):
+        rt = getattr(event.message, 'reply_to', None)
+        top_id = (
+            getattr(rt, 'reply_to_top_id', None) or getattr(rt, 'reply_to_msg_id', None)
+        ) if rt else None
+        tid = int(top_id or event.message.id)
         if getattr(action, 'title', None):
-            await save_forum_topic(chat_id, event.message.id, action.title)
+            await save_forum_topic(
+                chat_id,
+                tid,
+                action.title,
+                closed=bool(getattr(action, 'closed', False)),
+                overwrite=True,
+            )
     elif getattr(event.message, 'reply_to', None) and getattr(event.message.reply_to, 'forum_topic', False):
         top_id = getattr(event.message.reply_to, 'reply_to_top_id', None) or getattr(event.message.reply_to, 'reply_to_msg_id', None)
         if top_id:
+            existing_title = await get_forum_topic_title(chat_id, top_id)
+            if not existing_title or existing_title == f"Topic #{top_id}":
+                real_title, is_closed = await _resolve_topic_title_from_telegram(chat_id, top_id)
+                if real_title:
+                    await save_forum_topic(chat_id, top_id, real_title, closed=is_closed, overwrite=True)
+                    return
             await save_forum_topic(chat_id, top_id, f"Topic #{top_id}", overwrite=False)
 
 
@@ -4081,11 +4704,15 @@ async def help_command_handler(event):
         "• /uxseries [url] - ✨ Quick UXSeries scraper\n"
         "• /hdmaal [url] - 🎬 Quick HDMaal scraper\n"
         "• /xmovies [url] - 🎥 Quick XMoviesForYou scraper\n"
+        "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
+        "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
+        "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
         "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
         "• /bunkr [url] - ⚡ Quick Bunkr scraper\n"
         "• /status - 📡 Active tasks, admin, remaining & queue\n"
         "• /queue - 📋 View and edit upcoming download queue\n"
         "• /stats - 📊 Storage & bot stats\n"
+        "• /logs - 📜 View recent bot logs & warnings\n"
         "• /help - ❓ Show this guide\n\n"
         "<b>Topic Support:</b>\n"
         "When uploading to a Telegram group with topics enabled, you can choose to create a new topic, pick an existing one, or upload to General chat."
@@ -4109,11 +4736,14 @@ async def set_bot_commands():
         BotCommand(command="uxseries", description="✨ Quick UXSeries scraper"),
         BotCommand(command="hdmaal", description="🎬 Quick HDMaal scraper"),
         BotCommand(command="pimpbunny", description="🐰 Quick PimpBunny scraper"),
+        BotCommand(command="pornhub", description="🔥 Quick PornHub scraper"),
+        BotCommand(command="gofile", description="📦 Quick Gofile folder scraper"),
         BotCommand(command="viralchut", description="🔥 Quick Viralchut scraper"),
         BotCommand(command="bunkr", description="⚡ Quick Bunkr downloader"),
         BotCommand(command="status", description="📡 Active tasks, queue & bot status"),
         BotCommand(command="queue", description="📋 View and edit download queue"),
         BotCommand(command="stats", description="📊 Show uploader & storage stats"),
+        BotCommand(command="logs", description="📜 View recent bot logs"),
         BotCommand(command="help", description="❓ Show help guide"),
     ]
     await client(functions.bots.SetBotCommandsRequest(
@@ -4123,6 +4753,9 @@ async def set_bot_commands():
     ))
 
 async def main():
+    global _RESTART_REQUESTED
+    _RESTART_REQUESTED = False
+    _setup_file_logging()
     print("🚀 Starting Bot...")
     if MISTRAL_API_KEY:
         logger.info("Mistral AI naming & metadata: active")
@@ -4137,10 +4770,19 @@ async def main():
         BOT_USER_ID = int(me.id)
     print("✅ Setting commands...")
     await set_bot_commands()
-    await sync_forum_topics_to_supabase()
+    if supabase_client:
+        try:
+            existing_db_topics = await supabase_client.count(FORUM_TOPICS_TABLE, select_col="topic_id")
+            if existing_db_topics == 0:
+                await sync_forum_topics_to_supabase()
+        except Exception as e:
+            _log_supabase_topic_error("startup_check", e)
     await sync_download_queue_on_startup()
+    await _notify_post_restart()
     print("✅ Online.")
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
     asyncio.run(main())
+    if _RESTART_REQUESTED:
+        _exec_restart()

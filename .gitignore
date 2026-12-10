@@ -176,3 +176,4 @@ cython_debug/
 venv
 .temp_videos
 temp_videos
+.gofile_browser_profile/

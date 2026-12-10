@@ -171,12 +171,97 @@ class TestTermuxCompatibility(unittest.TestCase):
                     fake_sb.upsert.assert_not_awaited()
                     self.assertEqual(await bot.get_forum_topic_title(-1004425382912, 47), "Dainty Wilder")
 
+                    # DB takes precedence over stale local forum_topics.json for title, list, and count
+                    topics_file.write_text(
+                        json.dumps({
+                            "-1004425382912": {
+                                "47": {"id": 47, "title": "Stale Local Title", "closed": False},
+                                "999": {"id": 999, "title": "Deleted In DB", "closed": False},
+                            }
+                        }),
+                        encoding="utf-8",
+                    )
+                    fake_sb.select.side_effect = None
+                    fake_sb.select.return_value = [
+                        {"topic_id": 47, "title": "Fresh DB Title", "closed": False, "updated_at": "2026-12-10T00:00:00+00:00"}
+                    ]
+                    fake_sb.count = mock.AsyncMock(return_value=1)
+                    self.assertEqual(await bot.get_forum_topic_title(-1004425382912, 47), "Fresh DB Title")
+                    self.assertEqual(await bot._get_forum_topics_count(), 1)
+                    db_list = await bot.get_forum_topics_list(-1004425382912, limit=40)
+                    self.assertEqual([t["id"] for t in db_list], [47])
+                    self.assertEqual(db_list[0]["title"], "Fresh DB Title")
+
                     # Missing table 404 PGRST205 falls back cleanly to local forum_topics.json
                     req = httpx.Request("GET", "https://example.supabase.co/rest/v1/forum_topics")
                     resp = httpx.Response(404, request=req, text='{"code":"PGRST205"}')
                     fake_sb.select.side_effect = httpx.HTTPStatusError("not found", request=req, response=resp)
                     fallback_topics = await bot.get_forum_topics_list(-1004425382912, limit=40)
-                    self.assertEqual(fallback_topics, [{"id": 47, "title": "Dainty Wilder", "closed": False}])
+                    self.assertEqual(
+                        fallback_topics,
+                        [
+                            {"id": 999, "title": "Deleted In DB", "closed": False},
+                            {"id": 47, "title": "Fresh DB Title", "closed": False},
+                        ],
+                    )
+
+            asyncio.run(run())
+
+    def test_discover_topics_beyond_id_59_and_edits(self):
+        from types import SimpleNamespace
+        from telethon.tl import types
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            topics_file = Path(tmpdir) / "forum_topics.json"
+            fake_sb = mock.MagicMock()
+            fake_sb.upsert = mock.AsyncMock()
+
+            async def fake_get_messages(cid, ids=None):
+                id_list = list(ids or [])
+                out = []
+                for mid in id_list:
+                    if mid in (1, 100, 300, 600, 1000, 1500):
+                        out.append(SimpleNamespace(id=mid, action=None, reply_to=None))
+                    elif mid == 536:
+                        out.append(SimpleNamespace(
+                            id=536,
+                            action=types.MessageActionTopicCreate(title="Fantasybabe", icon_color=0),
+                            reply_to=None,
+                        ))
+                    elif mid == 1489:
+                        out.append(SimpleNamespace(
+                            id=1489,
+                            action=types.MessageActionTopicCreate(title="Old Name", icon_color=0),
+                            reply_to=None,
+                        ))
+                    elif mid == 1495:
+                        out.append(SimpleNamespace(
+                            id=1495,
+                            action=types.MessageActionTopicEdit(title="Sweet Fantassy", closed=False),
+                            reply_to=SimpleNamespace(forum_topic=True, reply_to_top_id=1489, reply_to_msg_id=1489),
+                        ))
+                    else:
+                        out.append(None)
+                return out
+
+            async def run():
+                with (
+                    mock.patch.object(bot, "FORUM_TOPICS_FILE", topics_file),
+                    mock.patch.object(bot, "supabase_client", fake_sb),
+                    mock.patch.object(bot, "_supabase_topics_missing_warned", False),
+                    mock.patch.object(bot.client, "get_messages", side_effect=fake_get_messages),
+                ):
+                    discovered = await bot.discover_topics_from_chat(-1004425382912)
+                    self.assertEqual(
+                        discovered,
+                        [
+                            {"id": 1489, "title": "Sweet Fantassy", "closed": False},
+                            {"id": 536, "title": "Fantasybabe", "closed": False},
+                        ],
+                    )
+                    fake_sb.upsert.assert_awaited_once()
+                    upserted_rows = fake_sb.upsert.call_args.args[1]
+                    self.assertEqual({r["topic_id"]: r["title"] for r in upserted_rows}, {1489: "Sweet Fantassy", 536: "Fantasybabe"})
 
             asyncio.run(run())
 

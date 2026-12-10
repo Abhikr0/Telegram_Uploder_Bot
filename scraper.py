@@ -39,6 +39,14 @@ try:
 except ImportError:
     HAS_YTDLP = False
 
+try:
+    from scrapling.fetchers import AsyncFetcher as _ScraplingAsyncFetcher, StealthyFetcher as _ScraplingStealthyFetcher
+    HAS_SCRAPLING = True
+except ImportError:
+    _ScraplingAsyncFetcher = None
+    _ScraplingStealthyFetcher = None
+    HAS_SCRAPLING = False
+
 def is_direct_media_url(url: str) -> bool:
     """Check if URL points directly to a video/stream file."""
     clean = urlparse(url).path.rstrip("/").lower()
@@ -73,6 +81,8 @@ def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
     is_uxseries = any(x in domain.lower() for x in ["uxseries", "azmaal"])
     is_hdmaal = any(x in domain.lower() for x in ["hdmaal", "pmaal", "maalcdn"])
     is_xmovies = any(x in domain.lower() for x in ["xmoviesforyou", "eternalslumber", "bestcdnfree"])
+    is_pornhub = any(x in domain.lower() for x in ["pornhub", "phncdn"])
+    is_gofile = "gofile.io" in domain.lower()
     is_coomer = any(x in domain.lower() for x in ["coomer", "kemono"])
 
     if is_bunkr:
@@ -90,6 +100,12 @@ def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
     elif is_xmovies:
         accept_val = "*/*" if is_media else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         default_referer = "https://xmoviesforyou.com/"
+    elif is_pornhub:
+        accept_val = "*/*" if is_media else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        default_referer = "https://www.pornhub.org/" if "pornhub.org" in (referer or domain).lower() else "https://www.pornhub.com/"
+    elif is_gofile:
+        accept_val = "*/*" if is_media else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        default_referer = "https://gofile.io/"
     elif is_coomer:
         accept_val = "text/css" if not is_media else "*/*"
         default_referer = f"https://{domain}/"
@@ -111,6 +127,11 @@ def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
         headers["Origin"] = "https://bunkr.cr"
     elif is_xmovies:
         headers["Origin"] = "https://xmoviesforyou.com"
+    elif is_pornhub:
+        ref_parsed = urlparse(headers["Referer"])
+        headers["Origin"] = f"{ref_parsed.scheme}://{ref_parsed.netloc}" if ref_parsed.netloc else "https://www.pornhub.org"
+    elif is_gofile:
+        headers["Origin"] = "https://gofile.io"
     elif is_coomer:
         headers["Origin"] = f"https://{domain}"
     return headers
@@ -305,6 +326,20 @@ def parse_media_url(url: str) -> Tuple[Optional[str], Optional[str], Optional[st
         from pimpbunny_adapter import parse_pimpbunny_url
 
         return parse_pimpbunny_url(url)
+
+    # 4b. Support PornHub URLs (pornhub.org / pornhub.com / pornhub.net / pornhubpremium.*)
+    if "pornhub" in domain_lower and not is_direct_media_url(url):
+        from pornhub_scraper import is_pornhub_domain, parse_pornhub_url
+
+        if is_pornhub_domain(domain_lower):
+            return parse_pornhub_url(url)
+
+    # 4c. Support Gofile URLs (gofile.io/d/<id>)
+    if "gofile.io" in domain_lower and not is_direct_media_url(url):
+        from gofile_scraper import is_gofile_domain, parse_gofile_url
+
+        if is_gofile_domain(domain_lower):
+            return parse_gofile_url(url)
 
     # 5. Direct Media File on ANY domain
     if is_direct_media_url(url):
@@ -2048,6 +2083,35 @@ async def extract_native_video(html: str, page_url: str) -> dict:
         "filename": sanitize(filename),
     }
 
+async def scrapling_fetch_html(url: str, stealth: bool = False) -> tuple[int, str, str]:
+    """Fetch rendered/anti-bot HTML via Scrapling (AsyncFetcher -> StealthyFetcher)."""
+    if not HAS_SCRAPLING:
+        return 0, url, ""
+    if not stealth and _ScraplingAsyncFetcher is not None:
+        try:
+            resp = await _ScraplingAsyncFetcher.get(url, stealthy_headers=True, follow_redirects=True, timeout=25)
+            body = getattr(resp, "html_content", None) or (resp.body.decode("utf-8", errors="ignore") if isinstance(getattr(resp, "body", None), (bytes, bytearray)) else "")
+            status = int(getattr(resp, "status", 0) or 0)
+            final_url = str(getattr(resp, "url", url) or url)
+            if status == 200 and body and not any(
+                m in body.lower() for m in ("bunny-shield", "shield-challenge", "cf-browser-verification", "just a moment...")
+            ):
+                return status, final_url, body
+        except Exception as e:
+            logger.debug(f"Scrapling AsyncFetcher failed for {url}: {e}")
+
+    if _ScraplingStealthyFetcher is not None:
+        try:
+            resp = await _ScraplingStealthyFetcher.async_fetch(url, headless=True, network_idle=True, timeout=30000)
+            body = getattr(resp, "html_content", None) or ""
+            status = int(getattr(resp, "status", 0) or 0)
+            final_url = str(getattr(resp, "url", url) or url)
+            return status, final_url, body
+        except Exception as e:
+            logger.debug(f"Scrapling StealthyFetcher failed for {url}: {e}")
+    return 0, url, ""
+
+
 async def extract_universal_video(page_url: str, client: httpx.AsyncClient = None) -> dict:
     """Universal video extractor for any website using deep HTML inspection + yt-dlp fallback."""
     if is_direct_media_url(page_url):
@@ -2073,8 +2137,25 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
     try:
         resp = await client.get(page_url)
         if resp.status_code in (403, 429, 503) and any(
-            k in resp.text.lower() for k in ("bunny-shield", "shield-challenge", "establishing a secure connection")
+            k in resp.text.lower() for k in ("bunny-shield", "shield-challenge", "establishing a secure connection", "cf-browser-verification", "just a moment")
         ):
+            if HAS_SCRAPLING and close_client:
+                s_status, s_url, s_html = await scrapling_fetch_html(page_url, stealth=True)
+                if s_status == 200 and s_html:
+                    native_data = await extract_native_video(s_html, s_url)
+                    if native_data.get("url"):
+                        srv = urlparse(page_url).netloc.replace("www.", "").split(".")[0] or "web"
+                        return {
+                            "id": sanitize(native_data["filename"]).replace(".mp4", ""),
+                            "service": srv,
+                            "name": native_data["filename"],
+                            "title": native_data["title"],
+                            "content": native_data["description"],
+                            "url": native_data["url"],
+                            "thumbnail": native_data["poster"],
+                            "poster": native_data["poster"],
+                            "file": {"path": native_data["url"], "name": native_data["filename"]},
+                        }
             logger.warning(f"Anti-bot challenge (HTTP {resp.status_code}) blocking {page_url}")
             return {}
         if resp.status_code == 200:
@@ -2084,6 +2165,15 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
                 pb = _parse_pimpbunny_video_html(str(resp.url), resp.text)
                 if is_direct_media_url(pb.get("url", "")):
                     return pb
+            if "pornhub" in page_url.lower():
+                from pornhub_scraper import resolve_pornhub_direct_url
+
+                try:
+                    _, _, ph = await resolve_pornhub_direct_url(page_url, client=client)
+                    if is_direct_media_url(ph.get("url", "")):
+                        return ph
+                except Exception as e:
+                    logger.debug(f"PornHub direct extract skipped for {page_url}: {e}")
             native_data = await extract_native_video(resp.text, page_url)
             if native_data.get("url"):
                 srv = urlparse(page_url).netloc.replace("www.", "").split(".")[0] or "web"
@@ -2196,10 +2286,20 @@ async def crawl_universal_page(target_url: str, page_range: tuple[int, int] | No
                 current_url = next_url
 
             resp = await client.get(current_url)
-            if resp.status_code != 200:
+            page_html = resp.text if resp.status_code == 200 else ""
+            if (resp.status_code in (403, 429, 503) or not page_html) and HAS_SCRAPLING and close_client:
+                s_status, _, s_html = await scrapling_fetch_html(current_url, stealth=(resp.status_code in (403, 429, 503)))
+                if s_status == 200 and s_html:
+                    page_html = s_html
+            if not page_html:
                 break
-            last_html = resp.text
+            last_html = page_html
             page_items = crawl_html_for_videos(last_html, current_url)
+            if not page_items and HAS_SCRAPLING and close_client:
+                s_status, _, s_html = await scrapling_fetch_html(current_url, stealth=True)
+                if s_status == 200 and s_html:
+                    last_html = s_html
+                    page_items = crawl_html_for_videos(last_html, current_url)
             for itm in page_items:
                 if itm["url"] not in seen_urls:
                     seen_urls.add(itm["url"])
@@ -2229,6 +2329,18 @@ async def fetch_all_posts(domain: str, service: str, user_id: str, page_range: t
         if post_id:
             return await fetch_pimpbunny_post(domain, user_id, post_id)
         return await fetch_pimpbunny_listing(domain, user_id, page_range)
+
+    # 0b. PornHub (single video, model/pornstar/user/channel, playlist, or listing)
+    is_pornhub = (service == "pornhub" or "pornhub" in domain.lower())
+    if is_pornhub:
+        if post_id:
+            return await fetch_pornhub_post(domain, user_id, post_id)
+        return await fetch_pornhub_listing(domain, user_id, page_range)
+
+    # 0c. Gofile (folders & files via Scrapling)
+    is_gofile = (service == "gofile" or "gofile.io" in domain.lower())
+    if is_gofile:
+        return await fetch_gofile_listing(domain, user_id, page_range)
 
     # 1. HDMaal
     is_hdmaal = (service == "hdmaal" or "hdmaal" in domain.lower())
@@ -2340,11 +2452,11 @@ def extract_video_urls(domain: str, posts: list[dict]) -> list[dict]:
 
         # Universal Web Videos (including Viralchut, UXSeries, HDMaal, XMoviesForYou, direct media, and crawled items)
         direct_url = p.get("url") or (p.get("file", {}).get("path") if str(p.get("file", {}).get("path", "")).startswith("http") else None) or p.get("viralchut_url") or p.get("uxseries_url") or p.get("hdmaal_url") or p.get("xmovies_url")
-        if direct_url or p.get("service") in ("viralchut", "uxseries", "hdmaal", "xmoviesforyou", "pimpbunny", "generic", "direct"):
+        if direct_url or p.get("service") in ("viralchut", "uxseries", "hdmaal", "xmoviesforyou", "pimpbunny", "pornhub", "gofile", "generic", "direct"):
             url = direct_url or p.get("url")
             name = p.get("name") or (sanitize(post_title) + ".mp4")
             if url and url not in urls:
-                videos.append({
+                entry = {
                     "url": url,
                     "name": sanitize(name),
                     "id": str(p.get("id", "unk")),
@@ -2357,7 +2469,14 @@ def extract_video_urls(domain: str, posts: list[dict]) -> list[dict]:
                     "platform": p.get("platform", ""),
                     "duration": p.get("duration", ""),
                     "user": creator_id or p.get("user") or "web"
-                })
+                }
+                if p.get("webpage_url"):
+                    entry["webpage_url"] = p["webpage_url"]
+                if p.get("gofile_token"):
+                    entry["gofile_token"] = p["gofile_token"]
+                if p.get("gofile_user_agent"):
+                    entry["gofile_user_agent"] = p["gofile_user_agent"]
+                videos.append(entry)
                 urls.add(url)
             continue
 
@@ -2668,6 +2787,45 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             headers["Referer"] = f"https://{domain}/"
             headers["Accept"] = "*/*"
 
+        # 2b. If PornHub, resolve direct stream URL if it's still a video page
+        elif video.get("service") == "pornhub" or "pornhub" in domain.lower():
+            raw_url = video.get("url") or video.get("webpage_url")
+            if raw_url and not is_direct_media_url(raw_url):
+                try:
+                    from pornhub_scraper import resolve_pornhub_direct_url
+
+                    direct_url, resolved_name, meta = await resolve_pornhub_direct_url(raw_url)
+                    if direct_url:
+                        url = direct_url
+                        video["url"] = direct_url
+                        if resolved_name:
+                            video["name"] = sanitize(resolved_name)
+                        if meta.get("thumbnail") and not video.get("thumbnail"):
+                            video["thumbnail"] = meta["thumbnail"]
+                        if meta.get("title") and not video.get("title"):
+                            video["title"] = meta["title"]
+                        if meta.get("actors") and not video.get("actors"):
+                            video["actors"] = meta["actors"]
+                        logger.info(f"Resolved PornHub direct video URL: {raw_url} -> {url[:60]}...")
+                except Exception as e:
+                    logger.error(f"Failed to resolve PornHub direct video URL for {raw_url}: {e}")
+                    return {"status": "error_html", "error": str(e)}
+
+            headers["Referer"] = f"https://{domain}/"
+            headers["Origin"] = f"https://{domain}"
+            headers["Accept"] = "*/*"
+
+        # 2c. If Gofile, attach accountToken cookie & matching Referer/User-Agent
+        elif video.get("service") == "gofile" or "gofile.io" in domain.lower():
+            from gofile_scraper import build_gofile_media_headers
+
+            headers.update(
+                build_gofile_media_headers(
+                    account_token=video.get("gofile_token", ""),
+                    user_agent=video.get("gofile_user_agent", ""),
+                )
+            )
+
         # 2. If Bunkr, resolve direct CDN signed URL dynamically
         elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or "bunkr" in domain:
             f_url = video.get("bunkr_f_url") or url
@@ -2717,6 +2875,15 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
                 headers["Referer"] = BUNKR_DL_REFERER
                 headers["Origin"] = "https://bunkr.cr"
                 headers["Sec-Fetch-Site"] = "cross-site"
+            elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
+                from gofile_scraper import build_gofile_media_headers
+
+                headers.update(
+                    build_gofile_media_headers(
+                        account_token=video.get("gofile_token", ""),
+                        user_agent=video.get("gofile_user_agent", ""),
+                    )
+                )
 
         # 3. Probe headers to get Content-Length and validate status
         # Send lightweight stream request to inspect response headers without downloading body
@@ -2728,7 +2895,7 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             req_headers["Origin"] = "https://bunkr.cr"
 
         async with client.stream("GET", url, headers=req_headers, timeout=30) as resp:
-            if resp.status_code in (401, 403, 404):
+            if resp.status_code in (401, 403, 404, 410, 474):
                 logger.error(f"HTTP {resp.status_code} error when inspecting {video.get('name')}")
                 return {"status": "error_html", "error": f"HTTP {resp.status_code}"}
 
@@ -2878,6 +3045,42 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
         headers["Referer"] = f"https://{domain}/"
         headers["Accept"] = "*/*"
 
+    # If this is a PornHub video, resolve direct stream URL if it's still a video page
+    elif video.get("service") == "pornhub" or "pornhub" in domain.lower():
+        raw_url = video.get("url") or video.get("webpage_url")
+        if raw_url and not is_direct_media_url(raw_url):
+            try:
+                from pornhub_scraper import resolve_pornhub_direct_url
+
+                direct_url, resolved_name, meta = await resolve_pornhub_direct_url(raw_url)
+                if direct_url:
+                    url = direct_url
+                    video["url"] = direct_url
+                    if resolved_name:
+                        video["name"] = sanitize(resolved_name)
+                        filepath = output_dir / f"{video['id']}_{video['name']}"
+                    if meta.get("thumbnail") and not video.get("thumbnail"):
+                        video["thumbnail"] = meta["thumbnail"]
+                    logger.info(f"Resolved PornHub direct URL: {raw_url} -> {url[:60]}...")
+            except Exception as e:
+                logger.error(f"Failed to resolve PornHub direct URL for {raw_url}: {e}")
+                return "error_html"
+
+        headers["Referer"] = f"https://{domain}/"
+        headers["Origin"] = f"https://{domain}"
+        headers["Accept"] = "*/*"
+
+    # If this is a Gofile video, attach accountToken cookie & matching Referer/User-Agent
+    elif video.get("service") == "gofile" or "gofile.io" in domain.lower():
+        from gofile_scraper import build_gofile_media_headers
+
+        headers.update(
+            build_gofile_media_headers(
+                account_token=video.get("gofile_token", ""),
+                user_agent=video.get("gofile_user_agent", ""),
+            )
+        )
+
     # If this is a Bunkr video, resolve the direct CDN signed URL dynamically
     elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or "bunkr" in domain:
         f_url = video.get("bunkr_f_url") or url
@@ -2967,6 +3170,15 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
             headers["Referer"] = BUNKR_DL_REFERER
             headers["Origin"] = "https://bunkr.cr"
             headers["Sec-Fetch-Site"] = "cross-site"
+        elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
+            from gofile_scraper import build_gofile_media_headers
+
+            headers.update(
+                build_gofile_media_headers(
+                    account_token=video.get("gofile_token", ""),
+                    user_agent=video.get("gofile_user_agent", ""),
+                )
+            )
     
     async def _download_multi_range(
         c: httpx.AsyncClient,
@@ -3365,6 +3577,42 @@ async def fetch_pimpbunny_listing(domain: str, user_id: str, page_range=None) ->
     base_url = f"https://{domain}/" if user_id == "home" else f"https://{domain}/{user_id.strip('/')}/"
     items = await fetch_pimpbunny_all_posts(base_url, page_range=page_range, service="pimpbunny")
     return items
+
+
+# ── PornHub (integrated via pornhub_scraper) ─────────────────────────────────
+
+
+async def fetch_pornhub_post(domain: str, user_id: str, post_id: str) -> list[dict]:
+    """Fetch a single PornHub video page into the bot's video-dict format."""
+    from pornhub_scraper import fetch_pornhub_all_posts
+
+    url = f"https://{domain}/view_video.php?viewkey={post_id}"
+    return await fetch_pornhub_all_posts(url, service="pornhub")
+
+
+async def fetch_pornhub_listing(domain: str, user_id: str, page_range=None) -> list[dict]:
+    """Fetch a PornHub model / pornstar / playlist / catalog listing into video-dict format."""
+    from pornhub_scraper import fetch_pornhub_all_posts
+
+    if user_id == "home":
+        base_url = f"https://{domain}/"
+    elif user_id.startswith("search/"):
+        term = user_id.split("/", 1)[1]
+        base_url = f"https://{domain}/video/search?search={term}"
+    else:
+        base_url = f"https://{domain}/{user_id.strip('/')}"
+    return await fetch_pornhub_all_posts(base_url, page_range=page_range, service="pornhub")
+
+
+# ── Gofile (integrated via gofile_scraper + Scrapling) ───────────────────────
+
+
+async def fetch_gofile_listing(domain: str, user_id: str, page_range=None) -> list[dict]:
+    """Fetch a Gofile share folder via Scrapling into video-dict format."""
+    from gofile_scraper import fetch_gofile_all_posts
+
+    base_url = f"https://{domain}/d/{user_id.strip('/')}"
+    return await fetch_gofile_all_posts(base_url, page_range=page_range, service="gofile")
 
 
 if __name__ == "__main__":

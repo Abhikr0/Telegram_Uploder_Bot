@@ -153,6 +153,7 @@ class TestBotUI(unittest.TestCase):
         bot.TASK_QUEUE.clear()
         bot.LAST_TASK_INFO.clear()
         bot.ADMIN_NAMES_CACHE.clear()
+        bot.ACTIVE_USERS.clear()
         bot._reset_supabase_queue_warning()
 
     def tearDown(self):
@@ -166,6 +167,7 @@ class TestBotUI(unittest.TestCase):
         bot.TASK_QUEUE.clear()
         bot.LAST_TASK_INFO.clear()
         bot.ADMIN_NAMES_CACHE.clear()
+        bot.ACTIVE_USERS.clear()
         bot._reset_supabase_queue_warning()
         self._tmpdir.cleanup()
 
@@ -217,10 +219,13 @@ class TestBotUI(unittest.TestCase):
         self.assertIn("Upcoming Queue:</b> <code>0</code>", text)
         labels = [b.text for row in kw["buttons"] for b in row]
         self.assertIn("🚀 New Download", labels)
+        self.assertIn("👥 Active (0) · Queue (0)", labels)
         self.assertIn("📊 Storage Stats", labels)
         self.assertIn("📋 Queue (0)", labels)
+        self.assertIn("📜 Logs", labels)
         self.assertIn("🧹 Clear Temp", labels)
         self.assertIn("🔄 Refresh", labels)
+        self.assertIn("🔁 Restart Bot", labels)
         self.assertIn("❓ Help Guide", labels)
         self.assertIn("📂 View Storage Channel", labels)
 
@@ -353,7 +358,7 @@ class TestBotUI(unittest.TestCase):
             [
                 "start", "download", "crawl", "newtopic", "addtopic", "deltopic",
                 "topics", "id", "xmovies", "uxseries", "hdmaal", "pimpbunny",
-                "viralchut", "bunkr", "status", "queue", "stats", "help",
+                "pornhub", "gofile", "viralchut", "bunkr", "status", "queue", "stats", "logs", "help",
             ],
         )
 
@@ -891,6 +896,291 @@ class TestBotUI(unittest.TestCase):
                 # Configured admins pass
                 self.assertTrue(bot.is_admin(1071616816))
                 self.assertTrue(bot.is_admin(507168915))
+
+        asyncio.run(run())
+
+    def test_logs_menu_command_and_filter_callbacks(self):
+        import logging
+        import re
+
+        async def run():
+            orig_log_file = bot.LOG_FILE
+            orig_buffer = list(bot._LOG_BUFFER)
+            fake_log_file = Path(self._tmpdir.name) / "bot.log"
+            fake_log_file.write_text(
+                "2026-12-10 10:00:00,000 - root - INFO - Disk boot ok\n"
+                "2026-12-10 10:00:01,000 - scraper - WARNING - HTTP 429 rate limited\n",
+                encoding="utf-8",
+            )
+            bot.LOG_FILE = fake_log_file
+            bot._LOG_BUFFER.clear()
+            try:
+                with mock.patch.object(bot, "is_admin", return_value=True):
+                    # 1. Falls back to bot.log when memory buffer is empty
+                    text_file, btns_file = bot._build_logs_view("ALL")
+                    _assert_valid_ui(self, text_file, btns_file)
+                    self.assertIn("bot.log", text_file)
+                    self.assertIn("Disk boot ok", text_file)
+
+                    # 2. Captures live logs & filters warnings/errors + escapes HTML
+                    bot._LOG_BUFFER.append((logging.INFO, "2026-12-10 10:01:00 - bot - INFO - <started>"))
+                    bot._LOG_BUFFER.append((logging.ERROR, "2026-12-10 10:01:05 - scraper - ERROR - HTTP 403 blocked"))
+
+                    ev_cmd = _DummyNewMessageEvent("/logs", sender_id=101)
+                    ev_cmd.pattern_match = re.match(r"^/logs(?:@\S+)?(?:\s+(warn|err|errors|all))?$", "/logs")
+                    await bot.logs_command_handler(ev_cmd)
+                    all_text, all_kw = ev_cmd.responses[0]
+                    _assert_valid_ui(self, all_text, all_kw["buttons"])
+                    self.assertIn("&lt;started&gt;", all_text)
+                    self.assertIn("HTTP 403 blocked", all_text)
+
+                    ev_warn = _DummyCallbackEvent(b"logs_view:WARN", sender_id=101)
+                    await bot.callback_handler(ev_warn)
+                    warn_text, warn_kw = ev_warn.calls[0][1], ev_warn.calls[0][2]
+                    _assert_valid_ui(self, warn_text, warn_kw["buttons"])
+                    self.assertNotIn("&lt;started&gt;", warn_text)
+                    self.assertIn("HTTP 403 blocked", warn_text)
+
+                    sent_files = []
+
+                    async def fake_send_file(chat_id, file_path, **kwargs):
+                        sent_files.append((chat_id, Path(file_path).name))
+
+                    with mock.patch.object(bot.client, "send_file", side_effect=fake_send_file):
+                        ev_dl = _DummyCallbackEvent(b"logs_file", sender_id=101)
+                        ev_dl.chat_id = 101
+                        await bot.callback_handler(ev_dl)
+                        self.assertEqual(sent_files, [(101, "bot.log")])
+            finally:
+                bot.LOG_FILE = orig_log_file
+                bot._LOG_BUFFER.clear()
+                bot._LOG_BUFFER.extend(orig_buffer)
+
+        asyncio.run(run())
+
+    def test_restart_button_prompt_confirm_and_post_restart_notice(self):
+        async def run():
+            orig_marker = bot.RESTART_MARKER_FILE
+            orig_restart_flag = bot._RESTART_REQUESTED
+            marker_file = Path(self._tmpdir.name) / ".restart_marker.json"
+            bot.RESTART_MARKER_FILE = marker_file
+            bot._RESTART_REQUESTED = False
+
+            hold = asyncio.Event()
+            active_task = asyncio.create_task(hold.wait())
+            bot.ACTIVE_TASKS["t_rst"] = {
+                "task_id": "t_rst",
+                "task": active_task,
+                "user_id": 101,
+                "admin": "Abhishek",
+                "url": "https://bunkr.cr/a/demo",
+                "stage": "running",
+                "state": {"total": 2, "downloaded": 0, "uploaded": 0, "skipped": 0, "failed": 0},
+            }
+            bot.TASK_QUEUE.append({
+                "queue_id": "q_rst",
+                "user_id": 101,
+                "admin": "Abhishek",
+                "url": "https://bunkr.cr/a/queued",
+                "dest": -1001234567890,
+            })
+
+            try:
+                with mock.patch.object(bot, "is_admin", return_value=True):
+                    ev_prompt = _DummyCallbackEvent(b"restart_prompt", sender_id=101)
+                    await bot.callback_handler(ev_prompt)
+                    p_text, p_kw = ev_prompt.calls[0][1], ev_prompt.calls[0][2]
+                    _assert_valid_ui(self, p_text, p_kw["buttons"])
+                    self.assertIn("Restart Bot?", p_text)
+                    self.assertIn("1</code> active", p_text)
+                    self.assertIn("1</code> queued", p_text)
+
+                    ev_confirm = _DummyCallbackEvent(b"restart_confirm", sender_id=101)
+                    ev_confirm.chat_id = 101
+                    ev_confirm.message_id = 777
+                    with mock.patch.object(bot.client, "disconnect", new_callable=mock.AsyncMock) as mock_disc:
+                        await bot.callback_handler(ev_confirm)
+                        mock_disc.assert_awaited_once()
+
+                    self.assertTrue(bot._RESTART_REQUESTED)
+                    self.assertTrue(active_task.cancelled())
+                    self.assertTrue(marker_file.exists())
+                    self.assertTrue(bot.DOWNLOAD_QUEUE_FILE.exists())
+
+                    with mock.patch.object(bot.client, "edit_message", new_callable=mock.AsyncMock) as mock_edit:
+                        await bot._notify_post_restart()
+                        mock_edit.assert_awaited_once_with(
+                            101, 777, "✅ <b>Bot restarted and online!</b>", parse_mode="html"
+                        )
+                    self.assertFalse(marker_file.exists())
+            finally:
+                if not active_task.done():
+                    active_task.cancel()
+                    await asyncio.gather(active_task, return_exceptions=True)
+                bot.RESTART_MARKER_FILE = orig_marker
+                bot._RESTART_REQUESTED = orig_restart_flag
+
+        asyncio.run(run())
+
+    def test_concurrent_two_admins_queue_and_active_users_button(self):
+        from types import SimpleNamespace
+
+        async def run():
+            gate = asyncio.Event()
+            launched = []
+
+            async def fake_download(
+                event,
+                url,
+                page_range_str,
+                target_channel_id=None,
+                selected_videos=None,
+                topic_id=None,
+                _task_info=None,
+            ):
+                launched.append((event.sender_id, url))
+                if _task_info is not None:
+                    _task_info["stage"] = "running"
+                    _task_info["state"] = {
+                        "total": 2,
+                        "downloaded": 0,
+                        "uploaded": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                        "active_downloads": {},
+                        "active_uploads": {"clip1.mp4": "10%"},
+                    }
+                await gate.wait()
+
+            alice = SimpleNamespace(first_name="Alice", last_name="", username="alice")
+            bob = SimpleNamespace(first_name="Bob", last_name="", username="bob")
+            ev1 = _DummyNewMessageEvent("/download https://bunkr.cr/a/one", sender_id=101, sender=alice)
+            ev2 = _DummyNewMessageEvent("/download https://bunkr.cr/a/two", sender_id=202, sender=bob)
+
+            with (
+                mock.patch.object(bot, "is_admin", return_value=True),
+                mock.patch.object(bot, "MAX_CONCURRENT_TASKS", 1),
+                mock.patch.object(bot, "STORAGE_CHANNELS", [-1001234567890]),
+                mock.patch.object(bot, "STORAGE_CHANNEL_ID", -1001234567890),
+                mock.patch.object(bot, "get_chat_title_cached", return_value="Vault"),
+                mock.patch.object(bot, "_get_supabase_media_count", return_value="10"),
+                mock.patch.object(bot, "download_and_upload", side_effect=fake_download),
+            ):
+                res1, res2 = await asyncio.gather(
+                    bot.enqueue_download_task(ev1, "https://bunkr.cr/a/one", None, -1001234567890),
+                    bot.enqueue_download_task(ev2, "https://bunkr.cr/a/two", None, -1001234567890),
+                )
+                await asyncio.sleep(0.01)
+
+                # Exactly one launched and the second queued atomically
+                self.assertEqual(len(launched), 1)
+                self.assertTrue((not res1[0] and res2[0]) or (res1[0] and not res2[0]))
+                self.assertEqual(len(bot.TASK_QUEUE), 1)
+
+                ev_start = _DummyNewMessageEvent("/start", sender_id=101, sender=alice)
+                await bot.start_handler(ev_start)
+                text, kw = ev_start.responses[0]
+                _assert_valid_ui(self, text, kw["buttons"])
+                self.assertIn("Active Users:</b>", text)
+                self.assertIn("Alice (@alice)", text)
+                self.assertIn("Bob (@bob)", text)
+                labels = [b.text for row in kw["buttons"] for b in row]
+                self.assertIn("👥 Active (1) · Queue (1)", labels)
+                self.assertIn("📋 Queue (1)", labels)
+
+                gate.set()
+                await asyncio.sleep(0.01)
+
+        asyncio.run(run())
+
+    def test_stream_thumbnail_uses_poster_without_disk_part_probe(self):
+        async def run():
+            thumb_path = Path(self._tmpdir.name) / "poster_thumb.jpg"
+            vid = {
+                "thumbnail": "https://cdn.example.com/poster.jpg",
+                "duration": 125,
+            }
+            with (
+                mock.patch.object(
+                    bot,
+                    "_run_ffmpeg_thumbnail",
+                    new=mock.AsyncMock(return_value=(False, "Stream #0:0: Video: h264, 1920x1080")),
+                ),
+                mock.patch.object(bot, "_fetch_fallback_thumbnail", new=mock.AsyncMock(return_value=True)) as mock_fb,
+                mock.patch("httpx.AsyncClient") as mock_http,
+            ):
+                meta, has_thumb = await bot.generate_stream_thumbnail_and_metadata(
+                    "https://cdn.example.com/video.mp4",
+                    {},
+                    thumb_path,
+                    file_size=50 * 1024 * 1024,
+                    vid=vid,
+                )
+                self.assertTrue(has_thumb)
+                self.assertEqual(meta["duration"], 125)
+                self.assertEqual((meta["width"], meta["height"]), (1920, 1080))
+                mock_fb.assert_awaited_once()
+                mock_http.assert_not_called()
+
+        asyncio.run(run())
+
+    def test_topics_sync_button_and_auto_track_resolves_real_title(self):
+        from types import SimpleNamespace
+        from telethon.tl import types
+
+        async def run():
+            synced_topics = [
+                {"id": 682, "title": "Pervmom", "closed": False},
+                {"id": 536, "title": "Fantasybabe", "closed": False},
+            ]
+            with (
+                mock.patch.object(bot, "is_admin", return_value=True),
+                mock.patch.object(bot, "_resolve_forum_dest", new=mock.AsyncMock(return_value=-1004425382912)),
+                mock.patch.object(bot, "get_chat_title_cached", new=mock.AsyncMock(return_value="Premium")),
+                mock.patch.object(bot, "get_forum_topics_list", new=mock.AsyncMock(return_value=synced_topics[:1])),
+                mock.patch.object(bot, "discover_topics_from_chat", new=mock.AsyncMock(return_value=synced_topics)) as mock_disc,
+            ):
+                ev_cmd = _DummyNewMessageEvent("/topics", sender_id=101)
+                await bot.topics_command_handler(ev_cmd)
+                self.assertEqual(len(ev_cmd.responses), 1)
+                self.assertIn("Fetching topics from group", ev_cmd.responses[0][0])
+
+            # Verify _build_topics_view and topics_sync callback directly
+            with (
+                mock.patch.object(bot, "is_admin", return_value=True),
+                mock.patch.object(bot, "get_chat_title_cached", new=mock.AsyncMock(return_value="Premium")),
+                mock.patch.object(bot, "discover_topics_from_chat", new=mock.AsyncMock(return_value=synced_topics)) as mock_disc,
+            ):
+                ev_sync = _DummyCallbackEvent(b"topics_sync:-1004425382912", sender_id=101)
+                await bot.callback_handler(ev_sync)
+                mock_disc.assert_awaited_once_with(-1004425382912)
+                final_call = ev_sync.calls[-1]
+                _assert_valid_ui(self, final_call[1], final_call[2]["buttons"])
+                self.assertIn("Pervmom", final_call[1])
+                self.assertIn("Fantasybabe", final_call[1])
+                btn_labels = [b.text for row in final_call[2]["buttons"] for b in row]
+                self.assertIn("🔄 Sync from Telegram", btn_labels)
+
+            # Verify auto_track_topics_in_groups resolves real title from root message
+            root_msg = SimpleNamespace(
+                id=682,
+                action=types.MessageActionTopicCreate(title="Pervmom", icon_color=0),
+            )
+            group_msg = SimpleNamespace(
+                id=999,
+                action=None,
+                reply_to=SimpleNamespace(forum_topic=True, reply_to_top_id=682, reply_to_msg_id=682),
+            )
+            ev_msg = SimpleNamespace(is_group=True, chat_id=-1004425382912, message=group_msg)
+            with (
+                mock.patch.object(bot, "get_forum_topic_title", new=mock.AsyncMock(return_value="Topic #682")),
+                mock.patch.object(bot.client, "get_messages", new=mock.AsyncMock(return_value=[root_msg])),
+                mock.patch.object(bot, "save_forum_topic", new=mock.AsyncMock()) as mock_save,
+            ):
+                await bot.auto_track_topics_in_groups(ev_msg)
+                mock_save.assert_awaited_once_with(
+                    -1004425382912, 682, "Pervmom", closed=False, overwrite=True
+                )
 
         asyncio.run(run())
 
