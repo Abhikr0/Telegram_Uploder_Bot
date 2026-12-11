@@ -172,6 +172,23 @@ class TestPimpBunnyPipeline(unittest.TestCase):
             asyncio.run(run_shield())
         self.assertIn("Bunny Shield", str(ctx.exception))
 
+        # Passive /.bunny-shield/bd/bunnyprint.js script on HTTP 200 page must not trigger false positive
+        passive_html = (
+            '<html><head><script src="/.bunny-shield/bd/bunnyprint.js" data-key="abc"></script></head>'
+            + creator_html
+        )
+        passive_transport = httpx.MockTransport(lambda req: httpx.Response(200, text=passive_html))
+
+        async def run_passive():
+            async with httpx.AsyncClient(transport=passive_transport, follow_redirects=True) as client:
+                return await pimpbunny_adapter.fetch_pimpbunny_all_posts(
+                    "https://pimpbunny.com/onlyfans-creators/luna-doll-leaks/",
+                    client=client,
+                )
+
+        passive_items = asyncio.run(run_passive())
+        self.assertEqual(len(passive_items), 1)
+
     def test_fetch_pimpbunny_single_video_html_and_403(self):
         video_html = """
         <html><head>

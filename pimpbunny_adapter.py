@@ -58,9 +58,16 @@ def _pimpbunny_headers(referer: str = f"https://{DEFAULT_DOMAIN}/") -> Dict[str,
 
 
 def _is_bunny_shield_response(status_code: int, html: str) -> bool:
+    if status_code in (403, 429, 503):
+        return True
     low = (html or "").lower()
-    return status_code == 403 or any(
-        k in low for k in ("bunny-shield", "shield-challenge", "establishing a secure connection")
+    return any(
+        k in low
+        for k in (
+            "shield-challenge",
+            "establishing a secure connection",
+            "/.bunny-shield/assets/",
+        )
     )
 
 
