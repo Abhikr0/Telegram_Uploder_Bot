@@ -1213,6 +1213,88 @@ class TestBotUI(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_wal_session_and_single_instance_lock(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_path = str(Path(tmpdir) / "unit_test_sess")
+            sess = bot._WalSQLiteSession(sess_path)
+            try:
+                mode = sess._conn.execute("PRAGMA journal_mode").fetchone()[0]
+                timeout_ms = sess._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                self.assertEqual(mode.lower(), "wal")
+                self.assertEqual(timeout_ms, 30000)
+            finally:
+                sess.close()
+
+            lock_path = Path(tmpdir) / ".bot.lock"
+            prev_fh = bot._INSTANCE_LOCK_FH
+            bot._INSTANCE_LOCK_FH = None
+            try:
+                bot._acquire_instance_lock(lock_path)
+                self.assertTrue(lock_path.exists())
+                if bot.fcntl is not None:
+                    with mock.patch.object(bot.fcntl, "flock", side_effect=BlockingIOError("locked")):
+                        bot._INSTANCE_LOCK_FH, saved_fh = None, bot._INSTANCE_LOCK_FH
+                        try:
+                            with self.assertRaises(RuntimeError) as ctx:
+                                bot._acquire_instance_lock(lock_path)
+                            self.assertIn("Another bot instance", str(ctx.exception))
+                        finally:
+                            bot._INSTANCE_LOCK_FH = saved_fh
+            finally:
+                bot._release_instance_lock(lock_path)
+                bot._INSTANCE_LOCK_FH = prev_fh
+            self.assertFalse(lock_path.exists())
+
+    def test_status_updater_shows_active_upload_on_first_edit(self):
+        edits = []
+
+        async def slow_resolve(domain, vid):
+            await asyncio.sleep(0.45)
+            return {"status": "skipped_size", "file_size": 2500 * 1024 * 1024}
+
+        class DummyMsg:
+            id = 77
+
+            async def edit(self, text, *args, **kwargs):
+                edits.append(text)
+                return self
+
+        class DummyEvent:
+            sender_id = 101
+            chat_id = 101
+            id = 55
+
+            async def respond(self, *args, **kwargs):
+                return DummyMsg()
+
+        async def run():
+            with (
+                mock.patch.object(bot, "ENABLE_STREAM_UPLOAD", True),
+                mock.patch.object(bot, "supabase_client", None),
+                mock.patch.object(bot, "resolve_media_stream_info", side_effect=slow_resolve),
+            ):
+                await bot.download_and_upload(
+                    DummyEvent(),
+                    "https://pimpbunny.com/onlyfans-creators/luna-doll-leaks/",
+                    None,
+                    selected_videos=[
+                        {
+                            "id": "v1",
+                            "name": "Clip_One.mp4",
+                            "url": "https://pimpbunny.com/videos/clip-one/",
+                            "service": "pimpbunny",
+                        }
+                    ],
+                )
+
+        asyncio.run(run())
+        progress_edits = [e for e in edits if "Pipeline Progress" in e]
+        self.assertGreaterEqual(len(progress_edits), 1)
+        self.assertIn("Active Uploads:", progress_edits[0])
+        self.assertIn("Clip_One.mp4", progress_edits[0])
+
 
 if __name__ == "__main__":
     unittest.main()

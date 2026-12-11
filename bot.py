@@ -4,6 +4,7 @@ import json
 import html
 import asyncio
 import logging
+import sqlite3
 from collections import deque
 from logging.handlers import RotatingFileHandler
 import shutil
@@ -18,6 +19,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 import httpx
 from telethon import TelegramClient, events, Button, functions, errors
+from telethon.sessions import SQLiteSession
 from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename, BotCommand, BotCommandScopeDefault
 from telethon.tl.functions.messages import CreateForumTopicRequest, GetForumTopicsRequest
 from telethon.tl import types
@@ -52,7 +54,13 @@ logging.getLogger("hachoir").setLevel(logging.ERROR)
 _IS_TTY: bool = sys.stderr.isatty()
 LOG_FILE = Path(__file__).parent / "bot.log"
 RESTART_MARKER_FILE = Path(__file__).parent / ".restart_marker.json"
+LOCK_FILE = Path(__file__).parent / ".bot.lock"
 _RESTART_REQUESTED: bool = False
+_INSTANCE_LOCK_FH = None
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 _LOG_BUFFER: deque[tuple[int, str]] = deque(maxlen=250)
 
 
@@ -288,10 +296,71 @@ async def _get_supabase_media_count() -> str:
     except Exception:
         return "N/A"
 
+class _WalSQLiteSession(SQLiteSession):
+    """SQLiteSession with WAL mode and extended busy_timeout to avoid 'database is locked' errors."""
+
+    def _cursor(self):
+        if self._conn is None:
+            self._conn = sqlite3.connect(self.filename, timeout=30.0, check_same_thread=False)
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                self._conn.execute("PRAGMA busy_timeout=30000")
+            except sqlite3.OperationalError:
+                pass
+        return self._conn.cursor()
+
+
+def _acquire_instance_lock(lock_path: Path = LOCK_FILE) -> None:
+    """Ensure only one bot process owns the session DB in this directory at a time."""
+    global _INSTANCE_LOCK_FH
+    if fcntl is None or _INSTANCE_LOCK_FH is not None:
+        return
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fh.seek(0)
+        existing_pid = fh.read().strip()
+        fh.close()
+        pid_note = f" (PID {existing_pid})" if existing_pid else ""
+        raise RuntimeError(
+            f"Another bot instance{pid_note} is already running in {lock_path.parent}. "
+            "Stop it before starting a new instance so the session DB does not lock."
+        ) from exc
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _INSTANCE_LOCK_FH = fh
+
+
+def _release_instance_lock(lock_path: Path = LOCK_FILE, unlink: bool = True) -> None:
+    """Release the single-instance file lock held by the current process."""
+    global _INSTANCE_LOCK_FH
+    fh = _INSTANCE_LOCK_FH
+    _INSTANCE_LOCK_FH = None
+    if fh is not None:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+    if unlink:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 MAX_UPLOAD_RETRIES = 3
 RETRY_DELAY = 5
-client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+client = TelegramClient(_WalSQLiteSession(SESSION_NAME), API_ID, API_HASH)
 
 class BoundedDict(dict):
     def __init__(self, maxsize=500):
@@ -932,6 +1001,12 @@ def _exec_restart() -> None:
             h.flush()
         except Exception:
             pass
+    try:
+        if getattr(client, "session", None) is not None:
+            client.session.close()
+    except Exception:
+        pass
+    _release_instance_lock(unlink=False)
     if sys.platform == "win32":
         subprocess.Popen(args)
         return
@@ -2642,6 +2717,9 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
         # Background status updater (throttled to avoid FloodWait)
         async def status_updater():
             last_text = ""
+            last_edit_err = ""
+            # Let initial stream/download workers enter active state before the first status edit.
+            await asyncio.sleep(0.25)
             while state["running"]:
                 text = (
                     f"📊 <b>Pipeline Progress ({'⚡ RAM Stream' if ENABLE_STREAM_UPLOAD else '💾 Disk Pipeline'}):</b>\n"
@@ -2672,10 +2750,16 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                     try:
                         await status_msg.edit(text, parse_mode='html', buttons=cancel_button)
                         last_text = text
+                        last_edit_err = ""
+                    except errors.MessageNotModifiedError:
+                        last_text = text
                     except errors.FloodWaitError as fwe:
                         await asyncio.sleep(fwe.seconds)
-                    except Exception:
-                        pass
+                    except Exception as edit_err:
+                        err_str = str(edit_err)
+                        if err_str != last_edit_err:
+                            logger.warning(f"Status message edit failed: {err_str}")
+                            last_edit_err = err_str
                 await _sync_active_task_to_db(task_info)
                 await asyncio.sleep(3.0)
 
@@ -4766,33 +4850,48 @@ async def main():
     global _RESTART_REQUESTED
     _RESTART_REQUESTED = False
     _setup_file_logging()
-    print("🚀 Starting Bot...")
-    if MISTRAL_API_KEY:
-        logger.info("Mistral AI naming & metadata: active")
-    else:
-        logger.info("Mistral AI naming & metadata: inactive (MISTRAL_API_KEY not set)")
-    await client.connect()
-    if not await client.is_user_authorized():
-        await client.sign_in(bot_token=BOT_TOKEN)
-    me = await client.get_me()
-    if me and getattr(me, "id", None):
-        global BOT_USER_ID
-        BOT_USER_ID = int(me.id)
-    print("✅ Setting commands...")
-    await set_bot_commands()
-    if supabase_client:
+    _acquire_instance_lock()
+    try:
+        print("🚀 Starting Bot...")
+        if MISTRAL_API_KEY:
+            logger.info("Mistral AI naming & metadata: active")
+        else:
+            logger.info("Mistral AI naming & metadata: inactive (MISTRAL_API_KEY not set)")
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.sign_in(bot_token=BOT_TOKEN)
+        me = await client.get_me()
+        if me and getattr(me, "id", None):
+            global BOT_USER_ID
+            BOT_USER_ID = int(me.id)
+        print("✅ Setting commands...")
+        await set_bot_commands()
+        if supabase_client:
+            try:
+                existing_db_topics = await supabase_client.count(FORUM_TOPICS_TABLE, select_col="topic_id")
+                if existing_db_topics == 0:
+                    await sync_forum_topics_to_supabase()
+            except Exception as e:
+                _log_supabase_topic_error("startup_check", e)
+        await sync_download_queue_on_startup()
+        await _notify_post_restart()
+        print("✅ Online.")
+        await client.run_until_disconnected()
+    finally:
         try:
-            existing_db_topics = await supabase_client.count(FORUM_TOPICS_TABLE, select_col="topic_id")
-            if existing_db_topics == 0:
-                await sync_forum_topics_to_supabase()
-        except Exception as e:
-            _log_supabase_topic_error("startup_check", e)
-    await sync_download_queue_on_startup()
-    await _notify_post_restart()
-    print("✅ Online.")
-    await client.run_until_disconnected()
+            if getattr(client, "session", None) is not None:
+                client.session.close()
+        except Exception:
+            pass
+        if not _RESTART_REQUESTED:
+            _release_instance_lock()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except RuntimeError as startup_err:
+        print(f"❌ {startup_err}")
+        logger.error(startup_err)
+        sys.exit(1)
     if _RESTART_REQUESTED:
         _exec_restart()

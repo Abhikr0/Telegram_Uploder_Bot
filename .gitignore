@@ -132,6 +132,10 @@ venv.bak/
 # Telethon session files (contain auth tokens — never commit these)
 *.session
 *.session-journal
+*.session-wal
+*.session-shm
+.bot.lock
+.restart_marker.json
 
 # Downloaded media & temp files
 bot_downloads/

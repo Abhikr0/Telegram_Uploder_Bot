@@ -410,14 +410,17 @@ class ParallelTransferrer:
     async def _create_sender(self) -> MTProtoSender:
         dc = await self.client._get_dc(self.dc_id)
         sender = MTProtoSender(self.auth_key, loggers=self.client._log)
-        await sender.connect(
-            self.client._connection(
-                dc.ip_address,
-                dc.port,
-                dc.id,
-                loggers=self.client._log,
-                proxy=self.client._proxy,
-            )
+        await asyncio.wait_for(
+            sender.connect(
+                self.client._connection(
+                    dc.ip_address,
+                    dc.port,
+                    dc.id,
+                    loggers=self.client._log,
+                    proxy=self.client._proxy,
+                )
+            ),
+            timeout=30.0,
         )
         if not self.auth_key:
             log.debug("Exporting auth to DC %s", self.dc_id)

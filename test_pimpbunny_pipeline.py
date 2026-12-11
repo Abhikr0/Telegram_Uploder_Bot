@@ -349,6 +349,58 @@ class TestPimpBunnyPipeline(unittest.TestCase):
         self.assertNotIn("&quot;", native["url"])
         self.assertTrue(native["url"].endswith("v-acctoken=tok1080"))
 
+    def test_resolve_media_stream_info_pimpbunny_uses_direct_resolver(self):
+        video_html = """
+        <html><head>
+        <meta property="og:title" content="Luna Clip | PimpBunny"/>
+        <meta property="og:image" content="https://pimpbunny.com/thumbs/101.jpg"/>
+        </head><body>
+        <script>
+        var player = {
+            video_url: 'https://pimpbunny.com/get_video/50/abc/100/101/101_1080p.mp4/?v-acctoken=tok101',
+            video_url_text: '1080p'
+        };
+        </script>
+        </body></html>
+        """
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            u = str(req.url)
+            if u == "https://pimpbunny.com/videos/luna-clip/":
+                return httpx.Response(200, text=video_html)
+            if "101_1080p.mp4" in u:
+                return httpx.Response(
+                    206,
+                    content=b"x" * 1025,
+                    headers={
+                        "Content-Type": "video/mp4",
+                        "Content-Range": "bytes 0-1024/52428800",
+                    },
+                )
+            return httpx.Response(404, text="Not found")
+
+        transport = httpx.MockTransport(handler)
+        vid = {
+            "id": "luna-clip",
+            "service": "pimpbunny",
+            "name": "Luna Clip.mp4",
+            "url": "https://pimpbunny.com/videos/luna-clip/",
+        }
+
+        async def run():
+            async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+                with mock.patch.object(
+                    scraper,
+                    "extract_universal_video",
+                    side_effect=AssertionError("should not fall back to extract_universal_video"),
+                ):
+                    return await scraper.resolve_media_stream_info("pimpbunny.com", vid, client=client)
+
+        info = asyncio.run(run())
+        self.assertEqual(info["status"], "ok")
+        self.assertEqual(info["file_size"], 52428800)
+        self.assertIn("v-acctoken=tok101", info["url"])
+
 
 if __name__ == "__main__":
     unittest.main()

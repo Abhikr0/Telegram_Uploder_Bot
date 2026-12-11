@@ -2139,7 +2139,7 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
         if resp.status_code in (403, 429, 503) and any(
             k in resp.text.lower() for k in ("bunny-shield", "shield-challenge", "establishing a secure connection", "cf-browser-verification", "just a moment")
         ):
-            if HAS_SCRAPLING and close_client:
+            if HAS_SCRAPLING:
                 s_status, s_url, s_html = await scrapling_fetch_html(page_url, stealth=True)
                 if s_status == 200 and s_html:
                     native_data = await extract_native_video(s_html, s_url)
@@ -2815,7 +2815,25 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             headers["Origin"] = f"https://{domain}"
             headers["Accept"] = "*/*"
 
-        # 2c. If Gofile, attach accountToken cookie & matching Referer/User-Agent
+        # 2c. If PimpBunny, resolve tokenized CDN URL if it's still a video page
+        elif video.get("service") == "pimpbunny" or "pimpbunny" in domain.lower():
+            raw_url = video.get("url")
+            if raw_url and not is_direct_media_url(raw_url):
+                try:
+                    direct_url = await _resolve_pimpbunny_direct_url(raw_url, video, client=client)
+                    if direct_url:
+                        url = direct_url
+                        logger.info(f"Resolved PimpBunny direct video URL: {raw_url} -> {url[:60]}...")
+                    else:
+                        return {"status": "error_html", "error": "No direct PimpBunny stream URL resolved"}
+                except Exception as e:
+                    logger.error(f"Failed to resolve PimpBunny direct video URL for {raw_url}: {e}")
+                    return {"status": "error_html", "error": str(e)}
+
+            headers["Referer"] = f"https://{domain}/"
+            headers["Accept"] = "*/*"
+
+        # 2d. If Gofile, attach accountToken cookie & matching Referer/User-Agent
         elif video.get("service") == "gofile" or "gofile.io" in domain.lower():
             from gofile_scraper import build_gofile_media_headers
 
@@ -3068,6 +3086,24 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
 
         headers["Referer"] = f"https://{domain}/"
         headers["Origin"] = f"https://{domain}"
+        headers["Accept"] = "*/*"
+
+    # If this is a PimpBunny video, resolve tokenized CDN URL if it's still a video page
+    elif video.get("service") == "pimpbunny" or "pimpbunny" in domain.lower():
+        raw_url = video.get("url")
+        if raw_url and not is_direct_media_url(raw_url):
+            try:
+                direct_url = await _resolve_pimpbunny_direct_url(raw_url, video, client=client)
+                if not direct_url:
+                    return "error_html"
+                url = direct_url
+                filepath = output_dir / f"{video['id']}_{video['name']}"
+                logger.info(f"Resolved PimpBunny direct URL: {raw_url} -> {url[:60]}...")
+            except Exception as e:
+                logger.error(f"Failed to resolve PimpBunny direct URL for {raw_url}: {e}")
+                return "error_html"
+
+        headers["Referer"] = f"https://{domain}/"
         headers["Accept"] = "*/*"
 
     # If this is a Gofile video, attach accountToken cookie & matching Referer/User-Agent
@@ -3559,6 +3595,37 @@ async def amain():
 # ── PimpBunny (integrated via pimpbunny_adapter) ─────────────────────────────
 # The pimpbunny_scraper package lives next to this file under pimpbunny_scraper/
 # and is exposed by pimpbunny_adapter.py (same directory).
+
+
+async def _resolve_pimpbunny_direct_url(raw_url: str, video: dict, client: httpx.AsyncClient = None) -> str:
+    """Resolve a PimpBunny video page URL to its direct CDN MP4 URL, falling back to Scrapling if challenged."""
+    from pimpbunny_adapter import _parse_pimpbunny_video_html, fetch_pimpbunny_all_posts
+
+    item: dict = {}
+    try:
+        items = await fetch_pimpbunny_all_posts(raw_url, service="pimpbunny", client=client)
+        item = items[0] if items else {}
+    except Exception as exc:
+        if "bunny shield" in str(exc).lower() and HAS_SCRAPLING:
+            s_status, s_url, s_html = await scrapling_fetch_html(raw_url, stealth=True)
+            if s_status == 200 and s_html:
+                item = _parse_pimpbunny_video_html(s_url, s_html, service="pimpbunny")
+            else:
+                raise
+        else:
+            raise
+
+    direct_url = item.get("url") or ""
+    if direct_url and is_direct_media_url(direct_url):
+        video["url"] = direct_url
+    else:
+        return ""
+    if item.get("name"):
+        video["name"] = sanitize(item["name"])
+    for field in ("thumbnail", "poster", "title", "duration", "actors"):
+        if item.get(field) and not video.get(field):
+            video[field] = item[field]
+    return direct_url
 
 
 async def fetch_pimpbunny_post(domain: str, user_id: str, post_id: str) -> list[dict]:
