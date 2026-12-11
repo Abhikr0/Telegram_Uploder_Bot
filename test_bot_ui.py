@@ -1184,6 +1184,35 @@ class TestBotUI(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_crawl_album_handles_message_not_modified_and_double_tap(self):
+        from telethon import errors as tl_errors
+
+        async def run():
+            bot.USER_STATES[101] = {"url": "https://pimpbunny.com/onlyfans-creators/luna-doll-leaks/"}
+            ev = _DummyCallbackEvent(b"crawl_album", sender_id=101)
+            calls = [0]
+
+            async def flaky_edit(text, **kwargs):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise tl_errors.MessageNotModifiedError(request=None)
+                ev.calls.append(("edit", text, kwargs))
+                return _DummyMessage()
+
+            ev.edit = flaky_edit
+            posts = [{"id": "1", "service": "pimpbunny", "url": "https://pimpbunny.com/videos/a/", "name": "A.mp4", "title": "A"}]
+            with (
+                mock.patch.object(bot, "is_admin", return_value=True),
+                mock.patch.object(bot, "fetch_all_posts", new=mock.AsyncMock(return_value=posts)),
+                mock.patch.object(bot, "extract_video_urls", return_value=posts),
+            ):
+                await bot.callback_handler(ev)
+                self.assertEqual(ev.answers[0], ("⏳ Crawling...", False))
+                self.assertEqual(len(ev.calls), 1)
+                self.assertIn("Album File Browser", ev.calls[0][1])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

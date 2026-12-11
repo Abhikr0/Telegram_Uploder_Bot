@@ -3259,7 +3259,7 @@ async def callback_handler(event):
 
     elif data == "cancel_flow":
         USER_STATES.pop(user_id, None)
-        await event.edit("❌ <b>Process Cancelled.</b>", parse_mode='html')
+        await _edit_callback_msg(event, "❌ <b>Process Cancelled.</b>")
         await event.answer("Cancelled", alert=False)
 
     elif data == "clear_temp":
@@ -3558,27 +3558,35 @@ async def callback_handler(event):
         videos = USER_STATES[user_id]['videos']
         USER_STATES[user_id]['selected'] = set(range(len(videos)))
         text, buttons = render_album_browser(user_id)
-        await event.edit(text, parse_mode='html', buttons=buttons)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer(f"✅ Selected all {len(videos)} files!", alert=False)
 
     elif data == "crawl_album":
         if user_id not in USER_STATES:
             await event.answer("ℹ️ Session expired. Please send the link again.", alert=True)
             return
+        if USER_STATES[user_id].get('_crawling'):
+            await event.answer("⏳ Already crawling, please wait...")
+            return
 
         url = USER_STATES[user_id].get('url', '')
-        await event.edit("⏳ <b>Crawling Album Files...</b>\nScanning source and extracting file list, please wait...", parse_mode='html')
+        USER_STATES[user_id]['_crawling'] = True
+        await event.answer("⏳ Crawling...")
+        await _edit_callback_msg(
+            event,
+            "⏳ <b>Crawling Album Files...</b>\nScanning source and extracting file list, please wait...",
+        )
 
         try:
             domain, service, cur_id, post_id = parse_media_url(url)
             posts = await fetch_all_posts(domain, service, cur_id, page_range=None, post_id=post_id)
             if not posts:
-                await event.edit("❌ <b>No posts or items found in this album.</b>", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
+                await _edit_callback_msg(event, "❌ <b>No posts or items found in this album.</b>", buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
                 return
 
             videos = extract_video_urls(domain, posts)
             if not videos:
-                await event.edit("⚠️ <b>No downloadable videos found in this album.</b>", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
+                await _edit_callback_msg(event, "⚠️ <b>No downloadable videos found in this album.</b>", buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
                 return
 
             USER_STATES[user_id]['videos'] = videos
@@ -3586,11 +3594,13 @@ async def callback_handler(event):
             USER_STATES[user_id]['browser_page'] = 0
 
             text, buttons = render_album_browser(user_id)
-            await event.edit(text, parse_mode='html', buttons=buttons)
-            await event.answer()
+            await _edit_callback_msg(event, text, buttons=buttons)
         except Exception as e:
             logger.error(f"Error crawling album: {e}")
-            await event.edit(f"❌ <b>Error crawling album:</b> {_esc(e)}", parse_mode='html', buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
+            await _edit_callback_msg(event, f"❌ <b>Error crawling album:</b> {_esc(e)}", buttons=[[Button.inline("❌ Close", b"cancel_flow")]])
+        finally:
+            if user_id in USER_STATES:
+                USER_STATES[user_id].pop('_crawling', None)
 
     elif data.startswith("sel_tog:"):
         if user_id not in USER_STATES or 'videos' not in USER_STATES[user_id]:
@@ -3611,7 +3621,7 @@ async def callback_handler(event):
         else:
             selected.add(idx)
         text, buttons = render_album_browser(user_id)
-        await event.edit(text, parse_mode='html', buttons=buttons)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer()
 
     elif data.startswith("sel_pg:"):
@@ -3625,7 +3635,7 @@ async def callback_handler(event):
             return
         USER_STATES[user_id]['browser_page'] = pg
         text, buttons = render_album_browser(user_id)
-        await event.edit(text, parse_mode='html', buttons=buttons)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer()
 
     elif data.startswith("sel_all_pg:"):
@@ -3645,7 +3655,7 @@ async def callback_handler(event):
         for i in range(start, end):
             selected.add(i)
         text, buttons = render_album_browser(user_id)
-        await event.edit(text, parse_mode='html', buttons=buttons)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer(f"Selected {max(0, end - start)} items.")
 
     elif data == "sel_clear":
@@ -3654,7 +3664,7 @@ async def callback_handler(event):
             return
         USER_STATES[user_id]['selected'] = set()
         text, buttons = render_album_browser(user_id)
-        await event.edit(text, parse_mode='html', buttons=buttons)
+        await _edit_callback_msg(event, text, buttons=buttons)
         await event.answer("Selection cleared.")
 
     elif data == "sel_confirm":
