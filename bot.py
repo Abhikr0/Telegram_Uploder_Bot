@@ -118,7 +118,7 @@ def _parse_admin_ids(raw: str) -> list[int]:
 
 
 ENV_FILE = Path(__file__).resolve().parent / ".env"
-load_dotenv(ENV_FILE)
+load_dotenv(ENV_FILE, override=True)
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -163,7 +163,10 @@ HTTP_STREAM_CONNECTIONS = _env_int("HTTP_STREAM_CONNECTIONS", 3 if IS_TERMUX els
 STREAM_PROBE_BYTES = _env_int(
     "STREAM_PROBE_BYTES", 6 * 1024 * 1024 if IS_TERMUX else 16 * 1024 * 1024, minimum=1024 * 1024
 )
-SESSION_NAME = os.getenv("TELETHON_SESSION", "uploader_bot_session").strip() or "uploader_bot_session"
+_default_session_name = (
+    f"uploader_bot_{_raw_bot_id}_session" if _raw_bot_id.isdigit() else "uploader_bot_session"
+)
+SESSION_NAME = os.getenv("TELETHON_SESSION", "").strip() or _default_session_name
 
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
@@ -3457,6 +3460,7 @@ async def callback_handler(event):
             "• /start - 🚀 Open main menu\n"
             "• /download [url] - 📥 Quick download\n"
             "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
+        "• /beeg [url] - 🔞 Quick Beeg scraper\n"
         "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
         "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
         "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
@@ -4323,6 +4327,23 @@ async def pornhub_command_handler(event):
     )
 
 
+@client.on(events.NewMessage(incoming=True, pattern=r"^/beeg(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+async def beeg_command_handler(event):
+    await _dispatch_url_command(
+        event,
+        event.pattern_match.group(1),
+        event.pattern_match.group(2),
+        "🔞 <b>Beeg Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape Creators, Tags, Homepage &amp; Single Videos from Beeg!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/beeg https://beeg.com/AnnyWalker</code>\n"
+        "• <code>/beeg https://beeg.com/AnnyWalker 1-2</code>\n"
+        "• <code>/beeg https://beeg.com/-0607475819055914</code>\n\n"
+        "Or simply paste any Beeg link directly into this chat!",
+    )
+
+
 @client.on(events.NewMessage(incoming=True, pattern=r"^/pimpbunny(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def pimpbunny_command_handler(event):
     await _dispatch_url_command(
@@ -4799,6 +4820,7 @@ async def help_command_handler(event):
         "• /hdmaal [url] - 🎬 Quick HDMaal scraper\n"
         "• /xmovies [url] - 🎥 Quick XMoviesForYou scraper\n"
         "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
+        "• /beeg [url] - 🔞 Quick Beeg scraper\n"
         "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
         "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
         "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
@@ -4830,6 +4852,7 @@ async def set_bot_commands():
         BotCommand(command="uxseries", description="✨ Quick UXSeries scraper"),
         BotCommand(command="hdmaal", description="🎬 Quick HDMaal scraper"),
         BotCommand(command="pimpbunny", description="🐰 Quick PimpBunny scraper"),
+        BotCommand(command="beeg", description="🔞 Quick Beeg scraper"),
         BotCommand(command="pornhub", description="🔥 Quick PornHub scraper"),
         BotCommand(command="gofile", description="📦 Quick Gofile folder scraper"),
         BotCommand(command="viralchut", description="🔥 Quick Viralchut scraper"),
@@ -4858,9 +4881,24 @@ async def main():
         else:
             logger.info("Mistral AI naming & metadata: inactive (MISTRAL_API_KEY not set)")
         await client.connect()
-        if not await client.is_user_authorized():
+        expected_bot_id = int(_raw_bot_id) if _raw_bot_id.isdigit() else None
+        authorized = await client.is_user_authorized()
+        me = await client.get_me() if authorized else None
+        if authorized and expected_bot_id and me and int(getattr(me, "id", 0) or 0) != expected_bot_id:
+            logger.warning(
+                f"Session '{SESSION_NAME}' belongs to bot {getattr(me, 'id', None)} "
+                f"(@{getattr(me, 'username', None)}), but BOT_TOKEN is for {expected_bot_id}; "
+                "resetting session and restarting for the new bot..."
+            )
+            await client.disconnect()
+            if getattr(client, "session", None) is not None:
+                client.session.close()
+                client.session.delete()
+            _RESTART_REQUESTED = True
+            return
+        if not authorized:
             await client.sign_in(bot_token=BOT_TOKEN)
-        me = await client.get_me()
+            me = await client.get_me()
         if me and getattr(me, "id", None):
             global BOT_USER_ID
             BOT_USER_ID = int(me.id)

@@ -357,7 +357,7 @@ class TestBotUI(unittest.TestCase):
             names,
             [
                 "start", "download", "crawl", "newtopic", "addtopic", "deltopic",
-                "topics", "id", "xmovies", "uxseries", "hdmaal", "pimpbunny",
+                "topics", "id", "xmovies", "uxseries", "hdmaal", "pimpbunny", "beeg",
                 "pornhub", "gofile", "viralchut", "bunkr", "status", "queue", "stats", "logs", "help",
             ],
         )
@@ -1294,6 +1294,54 @@ class TestBotUI(unittest.TestCase):
         self.assertGreaterEqual(len(progress_edits), 1)
         self.assertIn("Active Uploads:", progress_edits[0])
         self.assertIn("Clip_One.mp4", progress_edits[0])
+
+    def test_session_scoped_per_bot_id_and_mismatch_resets_session(self):
+        self.assertTrue(
+            bot.SESSION_NAME == f"uploader_bot_{bot._raw_bot_id}_session"
+            or not bot._raw_bot_id.isdigit()
+            or bot.os.getenv("TELETHON_SESSION", "").strip()
+        )
+
+        class FakeSession:
+            def __init__(self):
+                self.closed = 0
+                self.deleted = 0
+
+            def close(self):
+                self.closed += 1
+
+            def delete(self):
+                self.deleted += 1
+
+        fake_sess = FakeSession()
+        fake_client = mock.MagicMock()
+        fake_client.session = fake_sess
+        fake_client.connect = mock.AsyncMock()
+        fake_client.disconnect = mock.AsyncMock()
+        fake_client.is_user_authorized = mock.AsyncMock(return_value=True)
+        fake_client.get_me = mock.AsyncMock(return_value=type("Me", (), {"id": 8561742733, "username": "old_bot"})())
+        fake_client.sign_in = mock.AsyncMock()
+
+        async def run():
+            with (
+                mock.patch.object(bot, "client", fake_client),
+                mock.patch.object(bot, "_raw_bot_id", "9090806772"),
+                mock.patch.object(bot, "_setup_file_logging"),
+                mock.patch.object(bot, "_acquire_instance_lock"),
+                mock.patch.object(bot, "_release_instance_lock"),
+            ):
+                await bot.main()
+
+        prev_restart = bot._RESTART_REQUESTED
+        try:
+            asyncio.run(run())
+            self.assertTrue(bot._RESTART_REQUESTED)
+            self.assertEqual(fake_sess.deleted, 1)
+            self.assertGreaterEqual(fake_sess.closed, 1)
+            fake_client.disconnect.assert_awaited_once()
+            fake_client.sign_in.assert_not_called()
+        finally:
+            bot._RESTART_REQUESTED = prev_restart
 
 
 if __name__ == "__main__":
