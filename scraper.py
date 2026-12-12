@@ -82,6 +82,7 @@ def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
     is_hdmaal = any(x in domain.lower() for x in ["hdmaal", "pmaal", "maalcdn"])
     is_xmovies = any(x in domain.lower() for x in ["xmoviesforyou", "eternalslumber", "bestcdnfree"])
     is_pornhub = any(x in domain.lower() for x in ["pornhub", "phncdn"])
+    is_hqporner = any(x in domain.lower() for x in ["hqporner", "mydaddy", "bigcdn"])
     is_beeg = "beeg" in domain.lower()
     is_gofile = "gofile.io" in domain.lower()
     is_coomer = any(x in domain.lower() for x in ["coomer", "kemono"])
@@ -104,6 +105,9 @@ def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
     elif is_pornhub:
         accept_val = "*/*" if is_media else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         default_referer = "https://www.pornhub.org/" if "pornhub.org" in (referer or domain).lower() else "https://www.pornhub.com/"
+    elif is_hqporner:
+        accept_val = "*/*" if is_media else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        default_referer = "https://mydaddy.cc/" if is_media else "https://hqporner.com/"
     elif is_beeg:
         accept_val = "*/*" if is_media else "application/json, text/plain, */*"
         default_referer = f"https://{domain}/"
@@ -353,6 +357,13 @@ def parse_media_url(url: str) -> Tuple[Optional[str], Optional[str], Optional[st
 
         if is_beeg_domain(domain_lower):
             return parse_beeg_url(url)
+
+    # 4e. Support HQPorner URLs (search, category, actress, top, single videos)
+    if "hqporner" in domain_lower and not is_direct_media_url(url):
+        from hqporner_scraper import is_hqporner_domain, parse_hqporner_url
+
+        if is_hqporner_domain(domain_lower):
+            return parse_hqporner_url(url)
 
     # 5. Direct Media File on ANY domain
     if is_direct_media_url(url):
@@ -2362,6 +2373,13 @@ async def fetch_all_posts(domain: str, service: str, user_id: str, page_range: t
             return await fetch_beeg_post(domain, user_id, post_id)
         return await fetch_beeg_listing(domain, user_id, page_range)
 
+    # 0e. HQPorner (search/category/actress/top & mydaddy.cc direct MP4 embeds)
+    is_hqporner = (service == "hqporner" or "hqporner" in domain.lower())
+    if is_hqporner:
+        if post_id:
+            return await fetch_hqporner_post(domain, user_id, post_id)
+        return await fetch_hqporner_listing(domain, user_id, page_range)
+
     # 1. HDMaal
     is_hdmaal = (service == "hdmaal" or "hdmaal" in domain.lower())
     if is_hdmaal:
@@ -2472,7 +2490,7 @@ def extract_video_urls(domain: str, posts: list[dict]) -> list[dict]:
 
         # Universal Web Videos (including Viralchut, UXSeries, HDMaal, XMoviesForYou, direct media, and crawled items)
         direct_url = p.get("url") or (p.get("file", {}).get("path") if str(p.get("file", {}).get("path", "")).startswith("http") else None) or p.get("viralchut_url") or p.get("uxseries_url") or p.get("hdmaal_url") or p.get("xmovies_url")
-        if direct_url or p.get("service") in ("viralchut", "uxseries", "hdmaal", "xmoviesforyou", "pimpbunny", "pornhub", "beeg", "gofile", "generic", "direct"):
+        if direct_url or p.get("service") in ("viralchut", "uxseries", "hdmaal", "xmoviesforyou", "pimpbunny", "pornhub", "beeg", "hqporner", "gofile", "generic", "direct"):
             url = direct_url or p.get("url")
             name = p.get("name") or (sanitize(post_title) + ".mp4")
             if url and url not in urls:
@@ -2494,6 +2512,8 @@ def extract_video_urls(domain: str, posts: list[dict]) -> list[dict]:
                     entry["webpage_url"] = p["webpage_url"]
                 if p.get("beeg_url"):
                     entry["beeg_url"] = p["beeg_url"]
+                if p.get("hqporner_url"):
+                    entry["hqporner_url"] = p["hqporner_url"]
                 if p.get("gofile_token"):
                     entry["gofile_token"] = p["gofile_token"]
                 if p.get("gofile_user_agent"):
@@ -2837,7 +2857,20 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             headers["Origin"] = f"https://{domain}"
             headers["Accept"] = "*/*"
 
-        # 2c. If Beeg, resolve HLS stream URL via store.externulls.com
+        # 2c. If HQPorner, resolve progressive MP4 URL via mydaddy.cc embed
+        elif video.get("service") == "hqporner" or "hqporner" in domain.lower():
+            try:
+                direct_url = await _resolve_hqporner_video_entry(video, headers, client=client)
+                if direct_url:
+                    url = direct_url
+                    logger.info(f"Resolved HQPorner direct video URL: {video.get('id')} -> {url[:60]}...")
+                else:
+                    return {"status": "error_html", "error": "No direct HQPorner stream URL resolved"}
+            except Exception as e:
+                logger.error(f"Failed to resolve HQPorner direct video URL for {video.get('url')}: {e}")
+                return {"status": "error_html", "error": str(e)}
+
+        # 2d. If Beeg, resolve HLS stream URL via store.externulls.com
         elif video.get("service") == "beeg" or "beeg" in domain.lower():
             try:
                 direct_url = await _resolve_beeg_video_entry(video, client=client)
@@ -3126,6 +3159,19 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
         headers["Referer"] = f"https://{domain}/"
         headers["Origin"] = f"https://{domain}"
         headers["Accept"] = "*/*"
+
+    # If this is an HQPorner video, resolve progressive MP4 URL via mydaddy.cc embed
+    elif video.get("service") == "hqporner" or "hqporner" in domain.lower():
+        try:
+            direct_url = await _resolve_hqporner_video_entry(video, headers, client=client)
+            if not direct_url:
+                return "error_html"
+            url = direct_url
+            filepath = output_dir / f"{video['id']}_{video['name']}"
+            logger.info(f"Resolved HQPorner direct URL: {video.get('id')} -> {url[:60]}...")
+        except Exception as e:
+            logger.error(f"Failed to resolve HQPorner direct URL for {video.get('url')}: {e}")
+            return "error_html"
 
     # If this is a Beeg video, resolve HLS stream URL via store.externulls.com
     elif video.get("service") == "beeg" or "beeg" in domain.lower():
@@ -3777,6 +3823,60 @@ async def fetch_beeg_listing(domain: str, user_id: str, page_range=None) -> list
     else:
         base_url = f"https://{domain}/{user_id.strip('/')}"
     return await fetch_beeg_all_posts(base_url, page_range=page_range, service="beeg")
+
+
+# ── HQPorner (integrated via hqporner_scraper) ──────────────────────────────
+
+
+async def _resolve_hqporner_video_entry(video: dict, headers: dict, client: httpx.AsyncClient = None) -> str:
+    """Resolve an HQPorner video page URL to a progressive MP4 URL and update stream headers."""
+    from hqporner_scraper import resolve_hqporner_direct_url
+
+    raw_url = video.get("url") or video.get("hqporner_url") or video.get("webpage_url") or ""
+    if not raw_url:
+        return ""
+    if is_direct_media_url(raw_url):
+        headers["Referer"] = "https://mydaddy.cc/"
+        headers["Accept"] = "*/*"
+        return raw_url
+    direct_url, resolved_name, meta = await resolve_hqporner_direct_url(raw_url, client=client)
+    if not direct_url:
+        return ""
+    video["url"] = direct_url
+    if resolved_name:
+        video["name"] = sanitize(resolved_name)
+    for field in ("thumbnail", "poster", "title", "duration", "actors"):
+        if meta.get(field) and not video.get(field):
+            video[field] = meta[field]
+    if isinstance(meta.get("media_headers"), dict):
+        headers.update(meta["media_headers"])
+    else:
+        headers["Referer"] = "https://mydaddy.cc/"
+        headers["Accept"] = "*/*"
+    return direct_url
+
+
+async def fetch_hqporner_post(domain: str, user_id: str, post_id: str) -> list[dict]:
+    """Fetch a single HQPorner video page into the bot's video-dict format."""
+    from hqporner_scraper import fetch_hqporner_all_posts
+
+    url = f"https://{domain}/hdporn/{post_id.lstrip('/')}"
+    return await fetch_hqporner_all_posts(url, service="hqporner")
+
+
+async def fetch_hqporner_listing(domain: str, user_id: str, page_range=None) -> list[dict]:
+    """Fetch an HQPorner search, category, actress, top, or homepage listing."""
+    from urllib.parse import quote_plus
+    from hqporner_scraper import fetch_hqporner_all_posts
+
+    if not user_id or user_id == "home":
+        base_url = f"https://{domain}/"
+    elif user_id.startswith("search/"):
+        term = user_id.split("/", 1)[1]
+        base_url = f"https://{domain}/?q={quote_plus(term)}"
+    else:
+        base_url = f"https://{domain}/{user_id.strip('/')}"
+    return await fetch_hqporner_all_posts(base_url, page_range=page_range, service="hqporner")
 
 
 if __name__ == "__main__":

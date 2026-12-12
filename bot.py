@@ -3461,6 +3461,7 @@ async def callback_handler(event):
             "• /download [url] - 📥 Quick download\n"
             "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
         "• /beeg [url] - 🔞 Quick Beeg scraper\n"
+        "• /hqporner [url] - 🎬 Quick HQPorner scraper\n"
         "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
         "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
         "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
@@ -4327,6 +4328,23 @@ async def pornhub_command_handler(event):
     )
 
 
+@client.on(events.NewMessage(incoming=True, pattern=r"^/hqporner(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
+async def hqporner_command_handler(event):
+    await _dispatch_url_command(
+        event,
+        event.pattern_match.group(1),
+        event.pattern_match.group(2),
+        "🎬 <b>HQPorner Scraper</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Scrape Search, Categories, Actresses, Top &amp; Single Videos from HQPorner (with direct 1080p/720p RAM streaming)!\n\n"
+        "<b>Usage:</b>\n"
+        "• <code>/hqporner https://hqporner.com/?q=digital+playground</code>\n"
+        "• <code>/hqporner https://hqporner.com/?q=digital+playground 1-2</code>\n"
+        "• <code>/hqporner https://hqporner.com/hdporn/99585-Captain_America_a_XXX_parody.html</code>\n\n"
+        "Or simply paste any HQPorner link directly into this chat!",
+    )
+
+
 @client.on(events.NewMessage(incoming=True, pattern=r"^/beeg(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))
 async def beeg_command_handler(event):
     await _dispatch_url_command(
@@ -4821,6 +4839,7 @@ async def help_command_handler(event):
         "• /xmovies [url] - 🎥 Quick XMoviesForYou scraper\n"
         "• /pimpbunny [url] - 🐰 Quick PimpBunny scraper\n"
         "• /beeg [url] - 🔞 Quick Beeg scraper\n"
+        "• /hqporner [url] - 🎬 Quick HQPorner scraper\n"
         "• /pornhub [url] - 🔥 Quick PornHub scraper\n"
         "• /gofile [url] - 📦 Quick Gofile folder scraper\n"
         "• /viralchut [url] - 🔥 Quick Viralchut scraper\n"
@@ -4853,6 +4872,7 @@ async def set_bot_commands():
         BotCommand(command="hdmaal", description="🎬 Quick HDMaal scraper"),
         BotCommand(command="pimpbunny", description="🐰 Quick PimpBunny scraper"),
         BotCommand(command="beeg", description="🔞 Quick Beeg scraper"),
+        BotCommand(command="hqporner", description="🎬 Quick HQPorner scraper"),
         BotCommand(command="pornhub", description="🔥 Quick PornHub scraper"),
         BotCommand(command="gofile", description="📦 Quick Gofile folder scraper"),
         BotCommand(command="viralchut", description="🔥 Quick Viralchut scraper"),

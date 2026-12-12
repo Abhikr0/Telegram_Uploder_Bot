@@ -357,7 +357,7 @@ class TestBotUI(unittest.TestCase):
             names,
             [
                 "start", "download", "crawl", "newtopic", "addtopic", "deltopic",
-                "topics", "id", "xmovies", "uxseries", "hdmaal", "pimpbunny", "beeg",
+                "topics", "id", "xmovies", "uxseries", "hdmaal", "pimpbunny", "beeg", "hqporner",
                 "pornhub", "gofile", "viralchut", "bunkr", "status", "queue", "stats", "logs", "help",
             ],
         )
