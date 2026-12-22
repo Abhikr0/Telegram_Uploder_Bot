@@ -958,6 +958,23 @@ class TestBotUI(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_git_pull_for_restart_rejects_dirty_worktree(self):
+        completed = mock.Mock(returncode=0, stdout=" M bot.py\n", stderr="")
+        with mock.patch.object(bot.subprocess, "run", return_value=completed) as run_cmd:
+            ok, message = bot._git_pull_for_restart()
+        self.assertFalse(ok)
+        self.assertIn("uncommitted", message.lower())
+        self.assertEqual(run_cmd.call_count, 1)
+
+    def test_git_pull_for_restart_runs_ff_only_for_clean_worktree(self):
+        clean = mock.Mock(returncode=0, stdout="", stderr="")
+        pulled = mock.Mock(returncode=0, stdout="Already up to date.\\n", stderr="")
+        with mock.patch.object(bot.subprocess, "run", side_effect=[clean, pulled]) as run_cmd:
+            ok, message = bot._git_pull_for_restart()
+        self.assertTrue(ok)
+        self.assertIn("up to date", message)
+        self.assertEqual(run_cmd.call_args_list[1].args[0], ["git", "pull", "--ff-only"])
+
     def test_restart_button_prompt_confirm_and_post_restart_notice(self):
         async def run():
             orig_marker = bot.RESTART_MARKER_FILE
@@ -998,9 +1015,11 @@ class TestBotUI(unittest.TestCase):
                     ev_confirm = _DummyCallbackEvent(b"restart_confirm", sender_id=101)
                     ev_confirm.chat_id = 101
                     ev_confirm.message_id = 777
-                    with mock.patch.object(bot.client, "disconnect", new_callable=mock.AsyncMock) as mock_disc:
-                        await bot.callback_handler(ev_confirm)
-                        mock_disc.assert_awaited_once()
+                    with mock.patch.object(bot, "_git_pull_for_restart", return_value=(True, "pulled")) as pull_mock:
+                        with mock.patch.object(bot.client, "disconnect", new_callable=mock.AsyncMock) as mock_disc:
+                            await bot.callback_handler(ev_confirm)
+                            mock_disc.assert_awaited_once()
+                        pull_mock.assert_called_once_with()
 
                     self.assertTrue(bot._RESTART_REQUESTED)
                     self.assertTrue(active_task.cancelled())

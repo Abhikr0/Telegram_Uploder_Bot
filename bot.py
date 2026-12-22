@@ -900,7 +900,8 @@ def _build_restart_prompt() -> tuple[str, list]:
     lines = [
         "🔁 <b>Restart Bot?</b>",
         "━━━━━━━━━━━━━━━━━━━━━━━━",
-        "This will disconnect Telegram, reload <code>.env</code> and code, and start fresh.",
+        "This will fast-forward-pull Git updates, then disconnect Telegram and restart the bot.",
+        "Uncommitted or untracked files block the update, and the bot will stay running.",
     ]
     if active_count or queued_count:
         lines.append(
@@ -916,10 +917,66 @@ def _build_restart_prompt() -> tuple[str, list]:
     return "\n".join(lines), buttons
 
 
+def _git_pull_for_restart() -> tuple[bool, str]:
+    """Fast-forward the current checkout before a confirmed bot restart."""
+    repo_dir = Path(__file__).resolve().parent
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        if status.returncode != 0:
+            detail = (status.stderr or status.stdout).strip()
+            return False, detail or "Could not inspect Git worktree."
+        if status.stdout.strip():
+            return False, "Git pull skipped: uncommitted or untracked files are present."
+
+        pull = subprocess.run(
+            ["git", "pull", "--ff-only"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        detail = (pull.stdout or pull.stderr).strip()
+        if pull.returncode != 0:
+            return False, detail or f"git pull exited with status {pull.returncode}."
+        return True, detail or "Git checkout is up to date."
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
 async def _perform_bot_restart(event) -> None:
     global _RESTART_REQUESTED
+    try:
+        pull_ok, pull_message = await asyncio.to_thread(_git_pull_for_restart)
+    except Exception as e:
+        pull_ok, pull_message = False, str(e)
+    if not pull_ok:
+        logger.error(f"Git pull before restart failed: {pull_message}")
+        try:
+            await event.edit(
+                "❌ <b>Restart cancelled; Git update failed.</b>\n"
+                f"<code>{_esc(pull_message[:900])}</code>",
+                parse_mode="html",
+            )
+        except Exception:
+            await event.respond(
+                "❌ <b>Restart cancelled; Git update failed.</b>\n"
+                f"<code>{_esc(pull_message[:900])}</code>",
+                parse_mode="html",
+            )
+        return
+
     _RESTART_REQUESTED = True
-    logger.warning(f"Bot restart requested by admin {getattr(event, 'sender_id', '?')}")
+    logger.warning(f"Restart requested by admin {getattr(event, 'sender_id', '?')}; git pull: {pull_message}")
 
     for info in list(ACTIVE_TASKS.values()):
         t = info.get("task")
