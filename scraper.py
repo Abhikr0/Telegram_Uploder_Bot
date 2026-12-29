@@ -443,7 +443,7 @@ def parse_media_url(url: str) -> Tuple[Optional[str], Optional[str], Optional[st
 
     # 5. Universal Fallback for ANY Other Website
     srv = domain.replace("www.", "").split(".")[0] or "generic"
-    listing_patterns = re.compile(r'(/categor(y|ies)/|/tags?/|/channels?/|/users?/|/search|/browse|/gallery|/albums?|/playlists?|/page/\d+)', re.I)
+    listing_patterns = re.compile(r'(/categor(y|ies)/|/tags?/|/models?/|/channels?/|/users?/|/search|/browse|/gallery|/albums?|/playlists?|/page/\d+)', re.I)
     has_search_q = any(k in query_params for k in ("s", "q", "query", "search"))
 
     rel_path = clean_path.lstrip("/")
@@ -2117,6 +2117,7 @@ async def extract_native_video(html: str, page_url: str) -> dict:
                     break
 
     # JS Player Configs (prefer tokenized KVS player URLs over untokenized get_file contentUrl)
+    fallback_urls = []
     if not video_url or ("/get_file/" in video_url and "v-acctoken" not in video_url):
         kvs_candidates = []
         for s in soup.find_all("script"):
@@ -2130,7 +2131,14 @@ async def extract_native_video(html: str, page_url: str) -> dict:
                 kvs_candidates.append((1 if "v-acctoken" in cand else 0, int(hm.group(1)) if hm else 0, cand))
         if kvs_candidates:
             kvs_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            video_url = kvs_candidates[0][2]
+            ordered_urls = []
+            for _, _, cand in kvs_candidates:
+                cleaned = re.sub(r'(https?://[^/]+)\./', r'\1/', cand)
+                if cleaned not in ordered_urls:
+                    ordered_urls.append(cleaned)
+            if ordered_urls:
+                video_url = ordered_urls[0]
+                fallback_urls = ordered_urls[1:]
 
     if not video_url:
         for s in soup.find_all("script"):
@@ -2162,19 +2170,48 @@ async def extract_native_video(html: str, page_url: str) -> dict:
     if video_url:
         path_name = unquote(Path(urlparse(video_url).path).name)
         if any(path_name.lower().endswith(ext) for ext in STREAM_EXTENSIONS):
-            filename = path_name
+            if title and re.match(r"^\d+(?:_\d+p)?\.[a-z0-9]+$", path_name, re.I):
+                filename = f"{sanitize(title)}{Path(path_name).suffix.lower()}"
+            else:
+                filename = path_name
     if not filename or filename in ["video.mp4", "player.mp4", "master.m3u8", "index.m3u8"]:
         slug = urlparse(page_url).path.strip("/").split("/")[-1]
         base_name = title or slug or "video"
         filename = f"{sanitize(base_name)}.mp4"
 
-    return {
+    result = {
         "title": title or sanitize(filename).replace(".mp4", ""),
         "url": video_url,
         "poster": poster,
         "description": description[:300] if description else "",
         "filename": sanitize(filename),
     }
+    if fallback_urls:
+        result["fallback_urls"] = fallback_urls
+    return result
+
+
+async def _http_get_with_ipv4_fallback(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict | None = None,
+    **kwargs,
+) -> httpx.Response:
+    """Perform an HTTP GET, retrying once over IPv4 if dual-stack/IPv6 hits a TransportError."""
+    try:
+        return await client.get(url, **kwargs)
+    except httpx.TransportError:
+        ipv4_transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+        merged_headers = dict(getattr(client, "headers", None) or headers or {})
+        follow_redirects = getattr(client, "follow_redirects", True)
+        timeout = getattr(client, "timeout", 25)
+        async with httpx.AsyncClient(
+            transport=ipv4_transport,
+            headers=merged_headers,
+            follow_redirects=follow_redirects,
+            timeout=timeout,
+        ) as v4_client:
+            return await v4_client.get(url, **kwargs)
 
 async def scrapling_fetch_html(url: str, stealth: bool = False) -> tuple[int, str, str]:
     """Fetch rendered/anti-bot HTML via Scrapling (AsyncFetcher -> StealthyFetcher)."""
@@ -2228,7 +2265,7 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
         client = httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25)
         close_client = True
     try:
-        resp = await client.get(page_url)
+        resp = await _http_get_with_ipv4_fallback(client, page_url)
         if resp.status_code in (403, 429, 503) and any(
             k in resp.text.lower() for k in ("bunny-shield", "shield-challenge", "establishing a secure connection", "cf-browser-verification", "just a moment")
         ):
@@ -2238,7 +2275,7 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
                     native_data = await extract_native_video(s_html, s_url)
                     if native_data.get("url"):
                         srv = urlparse(page_url).netloc.replace("www.", "").split(".")[0] or "web"
-                        return {
+                        entry = {
                             "id": sanitize(native_data["filename"]).replace(".mp4", ""),
                             "service": srv,
                             "name": native_data["filename"],
@@ -2249,6 +2286,9 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
                             "poster": native_data["poster"],
                             "file": {"path": native_data["url"], "name": native_data["filename"]},
                         }
+                        if native_data.get("fallback_urls"):
+                            entry["fallback_urls"] = native_data["fallback_urls"]
+                        return entry
             logger.warning(f"Anti-bot challenge (HTTP {resp.status_code}) blocking {page_url}")
             return {}
         if resp.status_code == 200:
@@ -2270,7 +2310,7 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
             native_data = await extract_native_video(resp.text, page_url)
             if native_data.get("url"):
                 srv = urlparse(page_url).netloc.replace("www.", "").split(".")[0] or "web"
-                return {
+                entry = {
                     "id": sanitize(native_data["filename"]).replace(".mp4", ""),
                     "service": srv,
                     "name": native_data["filename"],
@@ -2281,6 +2321,9 @@ async def extract_universal_video(page_url: str, client: httpx.AsyncClient = Non
                     "poster": native_data["poster"],
                     "file": {"path": native_data["url"], "name": native_data["filename"]}
                 }
+                if native_data.get("fallback_urls"):
+                    entry["fallback_urls"] = native_data["fallback_urls"]
+                return entry
 
         # Fallback to yt-dlp
         if HAS_YTDLP:
@@ -2378,7 +2421,7 @@ async def crawl_universal_page(target_url: str, page_range: tuple[int, int] | No
                     break
                 current_url = next_url
 
-            resp = await client.get(current_url)
+            resp = await _http_get_with_ipv4_fallback(client, current_url)
             page_html = resp.text if resp.status_code == 200 else ""
             if (resp.status_code in (403, 429, 503) or not page_html) and HAS_SCRAPLING and close_client:
                 s_status, _, s_html = await scrapling_fetch_html(current_url, stealth=(resp.status_code in (403, 429, 503)))
@@ -2587,6 +2630,8 @@ def extract_video_urls(domain: str, posts: list[dict]) -> list[dict]:
                     entry["gofile_token"] = p["gofile_token"]
                 if p.get("gofile_user_agent"):
                     entry["gofile_user_agent"] = p["gofile_user_agent"]
+                if p.get("fallback_urls"):
+                    entry["fallback_urls"] = list(p["fallback_urls"])
                 videos.append(entry)
                 urls.add(url)
             continue
@@ -2644,19 +2689,52 @@ def sanitize(n: str) -> str:
 
 # ── Downloading ──────────────────────────────────────────────────────────────
 
+def _apply_redirect_headers(url: str, headers: dict, referer: str, video: dict) -> dict:
+    """Refresh host-specific media headers after following a redirect to a CDN host."""
+    cdn_host = urlparse(url).netloc
+    if not cdn_host:
+        return dict(headers or {})
+    updated = get_headers(cdn_host, referer, is_media=True)
+    if _is_bunkr_host(cdn_host):
+        _apply_bunkr_media_headers(updated)
+    elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
+        from gofile_scraper import build_gofile_media_headers
+
+        updated.update(
+            build_gofile_media_headers(
+                account_token=video.get("gofile_token", ""),
+                user_agent=video.get("gofile_user_agent", ""),
+            )
+        )
+    return updated
+
+
 async def resolve_redirect_url(url: str, headers: dict, client: httpx.AsyncClient = None) -> str:
-    """Follow redirects to get the final CDN URL (e.g. n2.coomer.st)."""
+    """Follow redirects to get the final CDN URL (e.g. n2.coomer.st or pcdn.cdntrex.com)."""
     if any(k in url.lower() for k in ["cdn.azmaal.com", "cdn.pmaal.com", "video.maalcdn.com"]):
         return url
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Range", "bytes=0-10")
+
+    async def _probe(c: httpx.AsyncClient) -> str:
+        async with c.stream("GET", url, headers=req_headers, timeout=15) as resp:
+            return str(resp.url)
+
     try:
-        req_headers = dict(headers or {})
-        req_headers.setdefault("Range", "bytes=0-10")
-        if client is not None:
-            async with client.stream("GET", url, headers=req_headers, timeout=15) as resp:
-                return str(resp.url)
-        async with httpx.AsyncClient(headers=req_headers, follow_redirects=True, timeout=15) as c:
-            async with c.stream("GET", url) as resp:
-                return str(resp.url)
+        try:
+            if client is not None:
+                return await _probe(client)
+            async with httpx.AsyncClient(headers=req_headers, follow_redirects=True, timeout=15) as c:
+                return await _probe(c)
+        except httpx.TransportError:
+            ipv4_transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+            async with httpx.AsyncClient(
+                transport=ipv4_transport,
+                headers=req_headers,
+                follow_redirects=True,
+                timeout=15,
+            ) as v4_client:
+                return await _probe(v4_client)
     except Exception as e:
         logger.warning(f"Redirect resolution failed for {url}: {e}")
         return url
@@ -3020,6 +3098,8 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
                 if item and item.get("url"):
                     url = item["url"]
                     video["url"] = item["url"]
+                    if item.get("fallback_urls"):
+                        video["fallback_urls"] = list(item["fallback_urls"])
                     if item.get("name"): video["name"] = sanitize(item["name"])
                     if item.get("thumbnail") and not video.get("thumbnail"): video["thumbnail"] = item["thumbnail"]
                     if item.get("title") and not video.get("title"): video["title"] = item["title"]
@@ -3030,79 +3110,96 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
                 logger.warning(f"Universal stream resolution failed for {video.get('name')}: {e}")
                 return {"status": "error_html", "error": str(e)}
 
-        # If stream is HLS (.m3u8, .mpd) or fragmented: signal fallback to disk download pipeline
-        if any(x in url.lower() for x in [".m3u8", ".mpd"]):
-            logger.info(f"HLS/Segmented stream detected for {video.get('name')}. Routing to disk downloader pipeline...")
-            return {"status": "error_html", "error": "HLS stream requires disk download pipeline"}
+        candidate_urls = [url] + [u for u in (video.get("fallback_urls") or []) if u and u != url]
+        last_error = {"status": "error_html", "error": "No playable media stream found"}
 
-        # 2. Resolve redirects
-        resolved_url = await resolve_redirect_url(url, headers, client=client)
-        if resolved_url and resolved_url != url:
-            logger.info(f"Redirect resolved: {url} -> {resolved_url}")
-            url = resolved_url
-            cdn_host = urlparse(url).netloc
-            headers = get_headers(cdn_host, referer, is_media=True)
-            if _is_bunkr_host(cdn_host):
-                _apply_bunkr_media_headers(headers)
-            elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
-                from gofile_scraper import build_gofile_media_headers
+        for idx, cand_url in enumerate(candidate_urls):
+            has_more = idx + 1 < len(candidate_urls)
 
-                headers.update(
-                    build_gofile_media_headers(
-                        account_token=video.get("gofile_token", ""),
-                        user_agent=video.get("gofile_user_agent", ""),
-                    )
-                )
+            # If stream is HLS (.m3u8, .mpd) or fragmented: signal fallback to disk download pipeline
+            if any(x in cand_url.lower() for x in [".m3u8", ".mpd"]):
+                logger.info(f"HLS/Segmented stream detected for {video.get('name')}. Routing to disk downloader pipeline...")
+                return {"status": "error_html", "error": "HLS stream requires disk download pipeline"}
 
-        # 3. Probe headers to get Content-Length and validate status
-        # Send lightweight stream request to inspect response headers without downloading body
-        req_headers = headers.copy()
-        if "Range" not in req_headers:
-            req_headers["Range"] = "bytes=0-1024"
-        if _is_bunkr_host(url):
-            req_headers["Referer"] = BUNKR_DL_REFERER
-            req_headers["Origin"] = "https://bunkr.cr"
+            cand_headers = dict(headers)
+            resolved_url = await resolve_redirect_url(cand_url, cand_headers, client=client)
+            probe_url = resolved_url or cand_url
+            if resolved_url and resolved_url != cand_url:
+                logger.info(f"Redirect resolved: {cand_url} -> {resolved_url}")
+                cand_headers = _apply_redirect_headers(resolved_url, cand_headers, referer, video)
 
-        async with client.stream("GET", url, headers=req_headers, timeout=30) as resp:
-            if resp.status_code in (401, 403, 404, 410, 474):
-                logger.error(f"HTTP {resp.status_code} error when inspecting {video.get('name')}")
-                return {"status": "error_html", "error": f"HTTP {resp.status_code}"}
+            # 3. Probe headers to get Content-Length and validate status
+            req_headers = cand_headers.copy()
+            if "Range" not in req_headers:
+                req_headers["Range"] = "bytes=0-1024"
+            if _is_bunkr_host(probe_url):
+                req_headers["Referer"] = BUNKR_DL_REFERER
+                req_headers["Origin"] = "https://bunkr.cr"
 
-            content_type = resp.headers.get("Content-Type", "").lower()
-            if "text/html" in content_type:
-                logger.error(f"Skipping {video.get('name')} (Received HTML instead of media)")
-                return {"status": "error_html", "error": "HTML response"}
+            async def _inspect_response(resp) -> dict | None:
+                if resp.status_code in (401, 403, 404, 410, 474):
+                    logger.error(f"HTTP {resp.status_code} error when inspecting {video.get('name')}")
+                    return {"status": "error_html", "error": f"HTTP {resp.status_code}"}
 
-            total_server_size = 0
-            content_range = resp.headers.get("Content-Range", "")
-            if content_range and "/" in content_range:
+                content_type = resp.headers.get("Content-Type", "").lower()
+                if "text/html" in content_type:
+                    logger.error(f"Skipping {video.get('name')} (Received HTML instead of media)")
+                    return {"status": "error_html", "error": "HTML response"}
+
+                total_server_size = 0
+                content_range = resp.headers.get("Content-Range", "")
+                if content_range and "/" in content_range:
+                    try:
+                        total_server_size = int(content_range.split("/")[-1])
+                    except ValueError:
+                        total_server_size = 0
+                elif "Content-Length" in resp.headers:
+                    try:
+                        total_server_size = int(resp.headers.get("Content-Length", 0))
+                    except ValueError:
+                        total_server_size = 0
+
+                if total_server_size > MAX_FILE_SIZE:
+                    logger.warning(f"Skipping {video.get('name')} (Size: {total_server_size} bytes exceeds 2000MB limit)")
+                    return {"status": "skipped_size", "file_size": total_server_size}
+
+                if 0 < total_server_size < MIN_FILE_SIZE:
+                    logger.warning(f"Skipping {video.get('name')} (Size: {total_server_size} bytes too small, likely broken)")
+                    return {"status": "skipped_small", "file_size": total_server_size}
+
+                clean_headers = {k: v for k, v in req_headers.items() if k.lower() != "range"}
+                return {
+                    "status": "ok",
+                    "url": probe_url,
+                    "headers": clean_headers,
+                    "name": video.get("name") or "video.mp4",
+                    "file_size": total_server_size,
+                }
+
+            try:
                 try:
-                    total_server_size = int(content_range.split("/")[-1])
-                except ValueError:
-                    total_server_size = 0
-            elif "Content-Length" in resp.headers:
-                try:
-                    total_server_size = int(resp.headers.get("Content-Length", 0))
-                except ValueError:
-                    total_server_size = 0
+                    async with client.stream("GET", probe_url, headers=req_headers, timeout=30) as resp:
+                        result = await _inspect_response(resp)
+                except httpx.TransportError:
+                    ipv4_transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+                    async with httpx.AsyncClient(
+                        transport=ipv4_transport, headers=req_headers, follow_redirects=True, timeout=30.0
+                    ) as v4_client:
+                        async with v4_client.stream("GET", probe_url, headers=req_headers, timeout=30) as resp:
+                            result = await _inspect_response(resp)
+            except Exception as exc:
+                logger.warning(f"Stream probe failed for {probe_url}: {exc}")
+                last_error = {"status": "error_html", "error": str(exc)}
+                if has_more:
+                    continue
+                raise
 
-            if total_server_size > MAX_FILE_SIZE:
-                logger.warning(f"Skipping {video.get('name')} (Size: {total_server_size} bytes exceeds 2000MB limit)")
-                return {"status": "skipped_size", "file_size": total_server_size}
+            if result["status"] != "error_html" or not has_more:
+                return result
+            last_error = result
+            logger.warning(f"Stream candidate failed for {video.get('name')} ({result.get('error')}), trying fallback quality...")
 
-            if 0 < total_server_size < MIN_FILE_SIZE:
-                logger.warning(f"Skipping {video.get('name')} (Size: {total_server_size} bytes too small, likely broken)")
-                return {"status": "skipped_small", "file_size": total_server_size}
-
-            # Strip Range header so callers receive clean headers for downloading/streaming the full file
-            clean_headers = {k: v for k, v in req_headers.items() if k.lower() != "range"}
-            return {
-                "status": "ok",
-                "url": url,
-                "headers": clean_headers,
-                "name": video.get("name") or "video.mp4",
-                "file_size": total_server_size
-            }
+        return last_error
     except Exception as e:
         logger.error(f"Error inspecting media stream for {video.get('name')}: {e}")
         return {"status": "error_html", "error": str(e)}
@@ -3321,6 +3418,8 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
             if item and item.get("url"):
                 url = item["url"]
                 video["url"] = item["url"]
+                if item.get("fallback_urls"):
+                    video["fallback_urls"] = list(item["fallback_urls"])
                 if item.get("name"):
                     video["name"] = sanitize(item["name"])
                     filepath = output_dir / f"{video['id']}_{video['name']}"
@@ -3373,24 +3472,17 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
         except Exception as e:
             logger.error(f"yt-dlp download failed for {video.get('name')}: {e}")
 
-    # Resolve the actual CDN URL by following redirects once upfront
-    resolved_url = await resolve_redirect_url(url, headers)
-    if resolved_url and resolved_url != url:
-        logger.info(f"Redirect resolved: {url} -> {resolved_url}")
-        url = resolved_url
-        cdn_host = urlparse(url).netloc
-        headers = get_headers(cdn_host, referer, is_media=True)
-        if _is_bunkr_host(cdn_host):
-            _apply_bunkr_media_headers(headers)
-        elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
-            from gofile_scraper import build_gofile_media_headers
+    candidate_urls = [url] + [u for u in (video.get("fallback_urls") or []) if u and u != url]
+    base_headers = dict(headers)
 
-            headers.update(
-                build_gofile_media_headers(
-                    account_token=video.get("gofile_token", ""),
-                    user_agent=video.get("gofile_user_agent", ""),
-                )
-            )
+    async def _prepare_candidate(cand_url: str) -> tuple[str, dict]:
+        resolved_url = await resolve_redirect_url(cand_url, base_headers)
+        if resolved_url and resolved_url != cand_url:
+            logger.info(f"Redirect resolved: {cand_url} -> {resolved_url}")
+            return resolved_url, _apply_redirect_headers(resolved_url, base_headers, referer, video)
+        return cand_url, dict(base_headers)
+
+    url, headers = await _prepare_candidate(candidate_urls[0])
     
     async def _download_multi_range(
         c: httpx.AsyncClient,
@@ -3672,11 +3764,23 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
                     return False
         return False
 
+    async def _run_with_client(c: httpx.AsyncClient):
+        nonlocal url, headers
+        res = "error_html"
+        for idx, cand_url in enumerate(candidate_urls):
+            if idx > 0:
+                url, headers = await _prepare_candidate(cand_url)
+            res = await _do_download(c)
+            if res != "error_html" or idx + 1 >= len(candidate_urls):
+                return res
+            logger.warning(f"Download candidate failed for {video['name']}, trying fallback quality...")
+        return res
+
     if client:
-        return await _do_download(client)
+        return await _run_with_client(client)
     else:
         async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=60) as c:
-            return await _do_download(c)
+            return await _run_with_client(c)
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
