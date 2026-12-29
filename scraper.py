@@ -2209,8 +2209,11 @@ async def _http_get_with_ipv4_fallback(
     **kwargs,
 ) -> httpx.Response:
     """Perform an HTTP GET, retrying once over IPv4 if dual-stack/IPv6 hits a TransportError."""
+    req_kwargs = dict(kwargs)
+    if headers is not None:
+        req_kwargs["headers"] = headers
     try:
-        return await client.get(url, **kwargs)
+        return await client.get(url, **req_kwargs)
     except httpx.TransportError:
         ipv4_transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
         merged_headers = dict(getattr(client, "headers", None) or headers or {})
@@ -2222,7 +2225,7 @@ async def _http_get_with_ipv4_fallback(
             follow_redirects=follow_redirects,
             timeout=timeout,
         ) as v4_client:
-            return await v4_client.get(url, **kwargs)
+            return await v4_client.get(url, **req_kwargs)
 
 async def scrapling_fetch_html(url: str, stealth: bool = False) -> tuple[int, str, str]:
     """Fetch rendered/anti-bot HTML via Scrapling (AsyncFetcher -> StealthyFetcher)."""

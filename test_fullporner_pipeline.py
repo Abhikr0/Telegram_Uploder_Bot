@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest import mock
 
 import httpx
 
@@ -180,6 +181,59 @@ class TestFullPornerPipeline(unittest.TestCase):
             self.assertEqual(items[0]["url"], "https://fullporner.com/watch/6b2fafd97e3c9641e8e9cd85")
             self.assertEqual(items[0]["thumbnail"], "https://imgs.xiaoshenke.net/thumb/1.jpg")
             self.assertEqual(items[1]["duration"], 25 * 60 + 41)
+
+        asyncio.run(run())
+
+    def test_listing_scrapling_fallback_and_stops_without_spurious_404(self):
+        page_last = """
+        <html><body>
+          <div class="video-card">
+            <div class="video-card-image">
+              <a class="popout" href="/watch/abc123">
+                <img alt="Final Clip" data-src="https://imgs.xiaoshenke.net/thumb/3.jpg" src="//static.xiaoshenke.net/img/blank.gif"/>
+              </a>
+            </div>
+            <div class="video-card-body">
+              <div class="video-title"><a class="popout" href="/watch/abc123">Final Clip</a></div>
+            </div>
+          </div>
+          <ul class="pagination">
+            <li><a href="/pornstar/kendra-sunderland/1">1</a></li>
+            <li><a href="/pornstar/kendra-sunderland/2">Next</a></li>
+          </ul>
+        </body></html>
+        """
+        seen_urls = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(req.url))
+            return httpx.Response(403, text="<html><title>Just a moment...</title></html>")
+
+        async def run():
+            with (
+                mock.patch.object(scraper, "HAS_SCRAPLING", True),
+                mock.patch.object(
+                    scraper,
+                    "scrapling_fetch_html",
+                    return_value=(200, "https://fullporner.com/pornstar/kendra-sunderland", page_last),
+                ) as sc_mock,
+                mock.patch("fullporner_scraper.asyncio.sleep", return_value=None),
+            ):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+                    items = await fullporner_scraper.fetch_fullporner_all_posts(
+                        "https://fullporner.com/pornstar/kendra-sunderland", client=client
+                    )
+            sc_mock.assert_called_once()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["id"], "abc123")
+            # Page 2 is not in numeric pagination links, so Next -> /2 is skipped (2 retry attempts on page 1)
+            self.assertEqual(
+                seen_urls,
+                [
+                    "https://fullporner.com/pornstar/kendra-sunderland",
+                    "https://fullporner.com/pornstar/kendra-sunderland",
+                ],
+            )
 
         asyncio.run(run())
 

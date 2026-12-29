@@ -4530,12 +4530,18 @@ async def crawl_command_handler(event):
         return
 
     user_id = event.sender_id
-    USER_STATES[user_id] = {'url': url, 'range': page_range, 'dest': STORAGE_CHANNEL_ID}
+    dest_id, topic_id = _extract_target_and_topic(event)
+    USER_STATES[user_id] = {
+        'url': url,
+        'range': page_range,
+        'dest': dest_id,
+        'topic_id': topic_id,
+    }
     status_m = await event.respond("⏳ <b>Crawling Webpage for Videos...</b>\nScanning source and extracting file list, please wait...", parse_mode='html')
     try:
         domain, service, cur_id, post_id = parse_media_url(url)
         pr = parse_page_range(page_range) if page_range else None
-        posts = await fetch_all_posts(domain, service, cur_id, page_range=pr, post_id=None)
+        posts = await fetch_all_posts(domain, service, cur_id, page_range=pr, post_id=post_id)
         if not posts:
             await status_m.edit("❌ <b>No videos found on this webpage.</b>", parse_mode='html')
             return
@@ -4550,7 +4556,7 @@ async def crawl_command_handler(event):
         await status_m.edit(text, parse_mode='html', buttons=buttons)
     except Exception as e:
         logger.error(f"Error crawling webpage: {e}")
-        await status_m.edit(f"❌ <b>Error crawling webpage:</b> {_esc(e)}", parse_mode='html')
+        await status_m.edit(f"❌ <b>Error crawling webpage:</b> {_esc(str(e) or type(e).__name__)}", parse_mode='html')
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/bunkr(?:@\S+)?(?:\s+(https?://\S+)(?:\s+([\d-]+))?)?$"))

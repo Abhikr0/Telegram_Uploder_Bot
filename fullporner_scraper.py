@@ -231,6 +231,50 @@ def _extract_player_candidates(player_html: str, player_url: str) -> Tuple[List[
     return candidates, poster
 
 
+async def _get_fp_html(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: Dict[str, str],
+    *,
+    allow_404: bool = False,
+) -> Tuple[int, str, str]:
+    """Fetch FullPorner HTML with IPv4 retry, transient backoff, and Scrapling fallback."""
+    import scraper
+
+    last_resp = None
+    last_err = None
+    for attempt in range(2):
+        try:
+            resp = await scraper._http_get_with_ipv4_fallback(client, url, headers=headers)
+            last_resp = resp
+            if allow_404 and resp.status_code == 404:
+                return 404, str(getattr(resp, "url", None) or url), resp.text
+            body = resp.text
+            final_url = str(getattr(resp, "url", None) or url)
+            is_cf = resp.status_code in (403, 429, 503) or any(
+                m in body.lower() for m in ("just a moment", "cf-browser-verification", "bunny-shield")
+            )
+            if resp.status_code == 200 and not is_cf:
+                return 200, final_url, body
+            if not is_cf and resp.status_code not in (500, 502, 504):
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            last_err = exc
+        if attempt == 0:
+            await asyncio.sleep(1.0)
+
+    if scraper.HAS_SCRAPLING:
+        s_status, s_url, s_html = await scraper.scrapling_fetch_html(url, stealth=True)
+        if s_status == 200 and s_html:
+            return 200, s_url or url, s_html
+
+    if last_resp is not None:
+        last_resp.raise_for_status()
+    if last_err is not None:
+        raise last_err
+    raise ValueError(f"Failed to fetch FullPorner page: {url}")
+
+
 async def resolve_fullporner_direct_url(
     raw_url: str,
     client: Optional[httpx.AsyncClient] = None,
@@ -245,18 +289,16 @@ async def resolve_fullporner_direct_url(
         client = httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30.0)
 
     try:
-        page_resp = await client.get(full_url, headers=headers)
-        page_resp.raise_for_status()
-        meta = _extract_watch_meta(page_resp.text, str(page_resp.url))
+        _, final_watch_url, watch_html = await _get_fp_html(client, full_url, headers)
+        meta = _extract_watch_meta(watch_html, final_watch_url)
         embed_url = meta.get("embed_url")
         if not embed_url:
             raise ValueError(f"Could not locate player iframe on {full_url}")
 
-        embed_headers = _fullporner_headers(domain, referer=str(page_resp.url))
-        embed_resp = await client.get(embed_url, headers=embed_headers)
-        embed_resp.raise_for_status()
+        embed_headers = _fullporner_headers(domain, referer=final_watch_url)
+        _, final_embed_url, embed_html = await _get_fp_html(client, embed_url, embed_headers)
 
-        candidates, poster = _extract_player_candidates(embed_resp.text, str(embed_resp.url))
+        candidates, poster = _extract_player_candidates(embed_html, final_embed_url)
         if not candidates:
             raise ValueError(f"No stream candidates found inside player {embed_url}")
         if poster and not meta.get("thumbnail"):
@@ -400,11 +442,12 @@ async def fetch_fullporner_all_posts(
     try:
         if post_id:
             video_url = f"https://{domain}/watch/{post_id.lstrip('/')}"
-            resp = await client.get(video_url, headers=headers)
-            if resp.status_code == 404:
+            status, final_watch_url, watch_html = await _get_fp_html(
+                client, video_url, headers, allow_404=True
+            )
+            if status == 404:
                 return []
-            resp.raise_for_status()
-            meta = _extract_watch_meta(resp.text, str(resp.url))
+            meta = _extract_watch_meta(watch_html, final_watch_url)
             title = meta.get("title") or f"FullPorner {post_id}"
             filename = _ai_sanitize_filename(title, ext=".mp4")
             return [{
@@ -413,16 +456,16 @@ async def fetch_fullporner_all_posts(
                 "name": filename,
                 "title": title,
                 "content": meta.get("content", ""),
-                "url": str(resp.url),
-                "webpage_url": str(resp.url),
-                "fullporner_url": str(resp.url),
+                "url": final_watch_url,
+                "webpage_url": final_watch_url,
+                "fullporner_url": final_watch_url,
                 "thumbnail": meta.get("thumbnail"),
                 "poster": meta.get("thumbnail"),
                 "actors": meta.get("actors", []),
                 "platform": "fullporner",
                 "duration": meta.get("duration", 0),
                 "user": (meta["actors"][0] if meta.get("actors") else "fullporner"),
-                "file": {"path": str(resp.url), "name": filename},
+                "file": {"path": final_watch_url, "name": filename},
             }]
 
         fallback_creator = ""
@@ -438,15 +481,14 @@ async def fetch_fullporner_all_posts(
 
         for page_num in range(start_p, end_p + 1):
             page_url = next_override or _build_fullporner_page_url(domain, user_id, page_num)
-            resp = await client.get(page_url, headers=headers)
-            if resp.status_code == 404:
-                if page_num == start_p:
-                    resp.raise_for_status()
+            status, final_page_url, page_html = await _get_fp_html(
+                client, page_url, headers, allow_404=(page_num > start_p)
+            )
+            if status == 404:
                 break
-            resp.raise_for_status()
 
             page_items, available_pages, next_url = parse_fullporner_listing_html(
-                str(resp.url), resp.text, service=service, fallback_creator=fallback_creator
+                final_page_url, page_html, service=service, fallback_creator=fallback_creator
             )
             added = 0
             for itm in page_items:
@@ -457,10 +499,10 @@ async def fetch_fullporner_all_posts(
 
             if added == 0:
                 break
-            has_next = bool(next_url) or ((page_num + 1) in available_pages)
+            has_next = ((page_num + 1) in available_pages) or (not available_pages and bool(next_url))
             if not has_next:
                 break
-            next_override = next_url if (next_url and page_num + 1 not in available_pages) else None
+            next_override = next_url if (not available_pages and next_url) else None
 
         return items
     finally:
