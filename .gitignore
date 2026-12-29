@@ -137,6 +137,13 @@ venv.bak/
 .bot.lock
 .restart_marker.json
 
+# Runtime state files
+download_queue.json
+forum_topics.json
+
+# macOS metadata
+.DS_Store
+
 # Downloaded media & temp files
 bot_downloads/
 downloads/
