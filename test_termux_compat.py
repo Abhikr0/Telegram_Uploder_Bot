@@ -15,6 +15,32 @@ import fasttelethon
 
 
 class TestTermuxCompatibility(unittest.TestCase):
+    def test_supabase_client_reuses_http_pool_between_requests(self):
+        created = []
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(201) if req.method == "POST" else httpx.Response(
+                206, headers={"Content-Range": "0-0/5"}
+            )
+        )
+        original_client = httpx.AsyncClient
+
+        def make_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            client = original_client(*args, **kwargs)
+            created.append(client)
+            return client
+
+        async def run():
+            client = bot.SupabaseRestClient("https://example.supabase.co", "test-key")
+            with mock.patch("bot.httpx.AsyncClient", side_effect=make_client):
+                await client.insert("media", {"id": "1"})
+                self.assertEqual(await client.count("media"), 5)
+            await client.close()
+
+        asyncio.run(run())
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].is_closed)
+
     def test_supabase_rest_client_insert_and_count(self):
         captured = []
 
@@ -38,6 +64,7 @@ class TestTermuxCompatibility(unittest.TestCase):
             with mock.patch("bot.httpx.AsyncClient", side_effect=mock_async_client):
                 await client.insert("media", {"id": "1", "title": "hello"})
                 total = await client.count("media")
+                await client.close()
             return total
 
         total = asyncio.run(run())
@@ -61,7 +88,9 @@ class TestTermuxCompatibility(unittest.TestCase):
                 "bot.httpx.AsyncClient",
                 side_effect=lambda *a, **kw: orig_async_client(*a, transport=transport, **kw),
             ):
-                return await client.count("media")
+                result = await client.count("media")
+                await client.close()
+                return result
 
         self.assertEqual(asyncio.run(run()), 0)
 
@@ -96,6 +125,7 @@ class TestTermuxCompatibility(unittest.TestCase):
                 )
                 rows = await client.select("forum_topics", params={"chat_id": "eq.-1004425382912"})
                 await client.delete("forum_topics", params={"chat_id": "eq.-1004425382912", "topic_id": "eq.47"})
+                await client.close()
             return rows
 
         rows = asyncio.run(run())

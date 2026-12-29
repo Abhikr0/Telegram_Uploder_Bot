@@ -174,7 +174,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 
 class SupabaseRestClient:
-    """Lightweight async PostgREST client using httpx (avoids pydantic/Rust deps on Termux)."""
+    """Lightweight async PostgREST client with a reusable HTTP connection pool."""
 
     def __init__(self, url: str, key: str):
         self.base_url = url.rstrip("/")
@@ -183,27 +183,31 @@ class SupabaseRestClient:
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=15.0)
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
 
     async def insert(self, table: str, row: dict) -> None:
         headers = {**self.headers, "Prefer": "return=minimal"}
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.post(
-                f"{self.base_url}/rest/v1/{table}",
-                headers=headers,
-                json=row,
-            )
-            resp.raise_for_status()
+        resp = await self._get_http_client().post(
+            f"{self.base_url}/rest/v1/{table}", headers=headers, json=row
+        )
+        resp.raise_for_status()
 
     async def select(self, table: str, params: dict | None = None) -> list[dict]:
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.get(
-                f"{self.base_url}/rest/v1/{table}",
-                headers=self.headers,
-                params=params,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data if isinstance(data, list) else []
+        resp = await self._get_http_client().get(
+            f"{self.base_url}/rest/v1/{table}", headers=self.headers, params=params
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
 
     async def upsert(
         self,
@@ -216,51 +220,44 @@ class SupabaseRestClient:
             return
         resolution = "ignore-duplicates" if ignore_duplicates else "merge-duplicates"
         headers = {**self.headers, "Prefer": f"resolution={resolution},return=minimal"}
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.post(
-                f"{self.base_url}/rest/v1/{table}",
-                headers=headers,
-                params={"on_conflict": on_conflict},
-                json=rows,
-            )
-            resp.raise_for_status()
+        resp = await self._get_http_client().post(
+            f"{self.base_url}/rest/v1/{table}",
+            headers=headers,
+            params={"on_conflict": on_conflict},
+            json=rows,
+        )
+        resp.raise_for_status()
 
     async def delete(self, table: str, params: dict) -> None:
         headers = {**self.headers, "Prefer": "return=minimal"}
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.delete(
-                f"{self.base_url}/rest/v1/{table}",
-                headers=headers,
-                params=params,
-            )
-            resp.raise_for_status()
+        resp = await self._get_http_client().delete(
+            f"{self.base_url}/rest/v1/{table}", headers=headers, params=params
+        )
+        resp.raise_for_status()
 
     async def update(self, table: str, params: dict, values: dict) -> None:
         headers = {**self.headers, "Prefer": "return=minimal"}
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.patch(
-                f"{self.base_url}/rest/v1/{table}",
-                headers=headers,
-                params=params,
-                json=values,
-            )
-            resp.raise_for_status()
+        resp = await self._get_http_client().patch(
+            f"{self.base_url}/rest/v1/{table}",
+            headers=headers,
+            params=params,
+            json=values,
+        )
+        resp.raise_for_status()
 
     async def count(self, table: str, select_col: str = "id") -> int:
         headers = {**self.headers, "Prefer": "count=exact", "Range": "0-0"}
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.get(
-                f"{self.base_url}/rest/v1/{table}?select={select_col}",
-                headers=headers,
-            )
-            if resp.status_code not in (200, 206, 416):
-                resp.raise_for_status()
-            content_range = resp.headers.get("Content-Range", "")
-            if "/" in content_range:
-                total_part = content_range.split("/")[-1].strip()
-                if total_part.isdigit():
-                    return int(total_part)
-            return 0
+        resp = await self._get_http_client().get(
+            f"{self.base_url}/rest/v1/{table}?select={select_col}", headers=headers
+        )
+        if resp.status_code not in (200, 206, 416):
+            resp.raise_for_status()
+        content_range = resp.headers.get("Content-Range", "")
+        if "/" in content_range:
+            total_part = content_range.split("/")[-1].strip()
+            if total_part.isdigit():
+                return int(total_part)
+        return 0
 
 
 supabase_client = None
@@ -2670,6 +2667,22 @@ def render_album_browser(user_id: int):
     return text, buttons
 
 
+async def _run_bounded_items(items, limit: int, worker) -> None:
+    """Process indexed items with a fixed worker pool instead of one task per item."""
+    item_iter = iter(enumerate(items))
+    worker_count = min(max(1, int(limit)), len(items))
+
+    async def consume() -> None:
+        while True:
+            item = next(item_iter, None)
+            if item is None:
+                return
+            await worker(*item)
+
+    if worker_count:
+        await asyncio.gather(*(consume() for _ in range(worker_count)))
+
+
 async def download_and_upload(event, url, page_range_str, target_channel_id=None, selected_videos=None, topic_id=None, _task_info=None):
     user_id = event.sender_id
     LAST_TASK_INFO[user_id] = {
@@ -3050,14 +3063,12 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                 await BAR_MANAGER.release_pos(pos)
 
         if ENABLE_STREAM_UPLOAD:
-            # Direct RAM-buffered streaming pipeline (zero disk usage for media files)
-            stream_sem = asyncio.Semaphore(STREAM_CONCURRENCY)
+            # Fixed-size worker pool avoids one waiting task per video on large collections.
             async def bounded_stream(idx, vid):
-                async with stream_sem:
-                    pending_items.pop(idx, None)
-                    await stream_pipeline_worker(vid)
+                pending_items.pop(idx, None)
+                await stream_pipeline_worker(vid)
 
-            await asyncio.gather(*[bounded_stream(idx, v) for idx, v in enumerate(videos)])
+            await _run_bounded_items(videos, STREAM_CONCURRENCY, bounded_stream)
         else:
             # Traditional disk-buffered pipeline
             upload_queue = asyncio.Queue(maxsize=3)
@@ -3174,13 +3185,11 @@ async def download_and_upload(event, url, page_range_str, target_channel_id=None
                         upload_queue.task_done()
 
             upload_tasks = [asyncio.create_task(upload_worker()) for _ in range(UPLOAD_CONCURRENCY)]
-            dl_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
             async def bounded_download(idx, vid):
-                async with dl_sem:
-                    pending_items.pop(idx, None)
-                    await download_worker(vid)
+                pending_items.pop(idx, None)
+                await download_worker(vid)
 
-            await asyncio.gather(*[bounded_download(idx, v) for idx, v in enumerate(videos)])
+            await _run_bounded_items(videos, DOWNLOAD_CONCURRENCY, bounded_download)
 
             for _ in range(len(upload_tasks)):
                 await upload_queue.put(None)
@@ -4025,6 +4034,15 @@ async def message_handler(event):
 
     if not await check_admin_or_notify(event):
         return
+
+    if user_id in USER_STATES:
+        state = USER_STATES[user_id].get('state')
+        if (
+            is_url
+            and state not in ('WAITING_URL', 'WAITING_QUEUE_URL', 'WAITING_TOPIC_TITLE')
+            and parse_media_url(text)[0]
+        ):
+            USER_STATES.pop(user_id, None)
 
     if user_id in USER_STATES:
         state = USER_STATES[user_id].get('state')
@@ -4998,6 +5016,11 @@ async def main():
                 client.session.close()
         except Exception:
             pass
+        if supabase_client is not None:
+            try:
+                await supabase_client.close()
+            except Exception as e:
+                logger.debug(f"Could not close Supabase HTTP client: {e}")
         if not _RESTART_REQUESTED:
             _release_instance_lock()
 

@@ -285,6 +285,14 @@ class TestBotUI(unittest.TestCase):
                 labels_s = [b.text for row in kw_s["buttons"] for b in row]
                 self.assertEqual(labels_s, ["🚀 Download Now", "🧵 Topic Options", "📍 Custom Channel", "❌ Cancel"])
 
+                # Pasting a new URL while an earlier menu prompt is open should start the new URL flow
+                bot.USER_STATES[101] = {"url": "https://bunkr.cr/a/old", "state": "WAITING_RANGE"}
+                ev_override = _DummyNewMessageEvent("https://bunkr.cr/a/zGfQScmN")
+                await bot.message_handler(ev_override)
+                self.assertEqual(len(ev_override.responses), 1)
+                self.assertIn("Album/Profile Detected!", ev_override.responses[0][0])
+                self.assertEqual(bot.USER_STATES[101]["url"], "https://bunkr.cr/a/zGfQScmN")
+
                 bot.USER_STATES.clear()
                 await bot.message_handler(ev_col)
                 self.assertEqual(len(ev_col.responses), 1)
@@ -955,6 +963,27 @@ class TestBotUI(unittest.TestCase):
                 bot.LOG_FILE = orig_log_file
                 bot._LOG_BUFFER.clear()
                 bot._LOG_BUFFER.extend(orig_buffer)
+
+        asyncio.run(run())
+
+    def test_bounded_item_runner_limits_scheduled_work_and_processes_all_items(self):
+        async def run():
+            active = 0
+            peak = 0
+            seen = []
+
+            async def handle(index, item):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0)
+                seen.append((index, item))
+                active -= 1
+
+            await bot._run_bounded_items(list(range(100)), 4, handle)
+            self.assertEqual(peak, 4)
+            self.assertEqual(len(seen), 100)
+            self.assertEqual(set(index for index, _ in seen), set(range(100)))
 
         asyncio.run(run())
 

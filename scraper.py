@@ -60,9 +60,77 @@ MAX_FILE_SIZE = 2000 * 1024 * 1024  # 2000MB limit for Telegram MTProto
 MIN_FILE_SIZE = 5000  # 5KB minimum to skip small error pages
 
 # Bunkr API Endpoints (adapted from Lysagxra/BunkrDownloader)
+BUNKR_PAGE_HOSTS = ("bunkr", "balbums")
+BUNKR_MEDIA_HOSTS = ("bunkr", "balbums", "cdn.cr", "scdn.st")
 BUNKR_SIGN_API = "https://glb-apisign.cdn.cr/sign"
 BUNKR_DL_API = "https://dl.bunkr.cr/api/_001_v2"
 BUNKR_DL_REFERER = "https://dl.bunkrr.cr/"
+
+
+def _is_bunkr_host(host_or_url: str, *, include_cdn: bool = True) -> bool:
+    lower = (host_or_url or "").lower()
+    tokens = BUNKR_MEDIA_HOSTS if include_cdn else BUNKR_PAGE_HOSTS
+    return any(tok in lower for tok in tokens)
+
+
+def _apply_bunkr_media_headers(headers: dict, origin: str = "https://bunkr.cr") -> dict:
+    headers["Referer"] = BUNKR_DL_REFERER
+    headers["Origin"] = origin
+    headers["Sec-Fetch-Site"] = "cross-site"
+    headers["Accept"] = "*/*"
+    return headers
+
+
+def _extract_bunkr_sign_urls(html: str) -> list[str]:
+    """Extract dynamic Bunkr signing endpoints from page HTML, falling back to BUNKR_SIGN_API."""
+    candidates: list[str] = []
+    patterns = (
+        r'(?:var|let|const)\s+(?:signUrl|SIGN_SERVICE_URL)\s*=\s*["\']([^"\']+)["\']',
+        r'["\']?(?:signUrl|sign_url)["\']?\s*:\s*["\']([^"\']+)["\']',
+        r'(https?://sign-[a-z0-9.-]+/sign)',
+    )
+    for pat in patterns:
+        for match in re.findall(pat, html, flags=re.I):
+            cleaned = match.replace("\\/", "/").strip()
+            if cleaned.startswith("http") and cleaned not in candidates:
+                candidates.append(cleaned)
+    if BUNKR_SIGN_API not in candidates:
+        candidates.append(BUNKR_SIGN_API)
+    return candidates
+
+
+async def _fetch_bunkr_html(url: str, client: httpx.AsyncClient) -> tuple[str, str]:
+    """Fetch a Bunkr HTML page with retries and Scrapling fallback on anti-bot blocks."""
+    last_resp = None
+    last_err = None
+    for attempt in range(2):
+        try:
+            resp = await client.get(url)
+            last_resp = resp
+            html = resp.text
+            final_url = str(getattr(resp, "url", None) or url)
+            is_cf = resp.status_code in (403, 429, 503) or (
+                "just a moment" in html.lower() or "cf-browser-verification" in html.lower()
+            )
+            if resp.status_code == 200 and not is_cf:
+                return html, final_url
+            if not is_cf and resp.status_code not in (500, 502, 504):
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            last_err = exc
+        if attempt == 0:
+            await asyncio.sleep(1.0)
+
+    if HAS_SCRAPLING:
+        s_status, s_url, s_html = await scrapling_fetch_html(url, stealth=True)
+        if s_status == 200 and s_html:
+            return s_html, s_url or url
+
+    if last_resp is not None:
+        last_resp.raise_for_status()
+    if last_err is not None:
+        raise last_err
+    raise ValueError(f"Failed to fetch Bunkr page: {url}")
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +144,7 @@ def decode_cf_email(cf_hex: str) -> str:
         return ""
 
 def get_headers(domain=DEFAULT_DOMAIN, referer=None, is_media: bool = False):
-    is_bunkr = any(x in domain.lower() for x in ["bunkr", "balbums", "cdn.cr"])
+    is_bunkr = _is_bunkr_host(domain, include_cdn=True)
     is_viralchut = any(x in domain.lower() for x in ["viralchut", "desibp"])
     is_uxseries = any(x in domain.lower() for x in ["uxseries", "azmaal"])
     is_hdmaal = any(x in domain.lower() for x in ["hdmaal", "pmaal", "maalcdn"])
@@ -309,7 +377,7 @@ def parse_media_url(url: str) -> Tuple[Optional[str], Optional[str], Optional[st
             return domain, "xmoviesforyou", slug, slug
 
     # 2. Support Bunkr URLs (albums and single items across all mirrors)
-    is_bunkr = any(x in domain_lower for x in ["bunkr", "balbums"])
+    is_bunkr = _is_bunkr_host(domain_lower, include_cdn=False)
     if is_bunkr:
         bunkr_album_match = re.match(r"^/a/([^/?#]+)", clean_path)
         if bunkr_album_match:
@@ -490,10 +558,10 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
     
     async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30) as client:
         url_p1 = f"https://{domain}/a/{album_id}?page=1"
-        resp_p1 = await client.get(url_p1)
-        resp_p1.raise_for_status()
-        
-        soup = BeautifulSoup(resp_p1.text, 'html.parser')
+        html_p1, final_p1 = await _fetch_bunkr_html(url_p1, client)
+        effective_domain = urlparse(final_p1).netloc or domain
+
+        soup = BeautifulSoup(html_p1, 'html.parser')
         max_page = 1
 
         # Check <nav class="pagination"> or pagination navigation
@@ -522,9 +590,10 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
                 page_soup = soup
             else:
                 print(f"   Fetching page {p}/{max_page}...", end="\r")
-                resp = await client.get(f"https://{domain}/a/{album_id}?page={p}")
-                resp.raise_for_status()
-                page_soup = BeautifulSoup(resp.text, 'html.parser')
+                page_html, _ = await _fetch_bunkr_html(
+                    f"https://{effective_domain}/a/{album_id}?page={p}", client
+                )
+                page_soup = BeautifulSoup(page_html, 'html.parser')
 
             # Decode Cloudflare email obfuscation on any filenames
             for cf in page_soup.find_all(class_=re.compile(r'__cf_email__')):
@@ -553,7 +622,7 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
                     if thumb_img:
                         raw_src = thumb_img.get('data-src') or thumb_img.get('src')
                         if raw_src and not raw_src.endswith('.svg'):
-                            thumb_url = urljoin(f"https://{domain}", raw_src)
+                            thumb_url = urljoin(f"https://{effective_domain}", raw_src)
                 title = ""
                 name_elem = card.find(class_=re.compile(r'(text-subs|theName|truncate|font-semibold)'))
                 if name_elem:
@@ -566,7 +635,7 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
                 if item_type == 'v' and not Path(title).suffix:
                     title += ".mp4"
 
-                full_url = urljoin(f"https://{domain}", href)
+                full_url = urljoin(f"https://{effective_domain}", href)
                 all_items.append({
                     "id": slug,
                     "service": "bunkr",
@@ -596,7 +665,7 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
                     if thumb_img:
                         raw_src = thumb_img.get('data-src') or thumb_img.get('src')
                         if raw_src and not raw_src.endswith('.svg'):
-                            thumb_url = urljoin(f"https://{domain}", raw_src)
+                            thumb_url = urljoin(f"https://{effective_domain}", raw_src)
                     name_elem = item_div.find(class_='theName')
                     title = name_elem.text.strip() if name_elem else item_div.get('title', '')
                     if not title:
@@ -604,7 +673,7 @@ async def fetch_bunkr_album(domain: str, album_id: str, page_range: tuple[int, i
                     all_items.append({
                         "id": slug,
                         "service": "bunkr",
-                        "bunkr_f_url": urljoin(f"https://{domain}", href),
+                        "bunkr_f_url": urljoin(f"https://{effective_domain}", href),
                         "name": sanitize(title),
                         "thumbnail": thumb_url,
                         "poster": thumb_url,
@@ -2402,7 +2471,7 @@ async def fetch_all_posts(domain: str, service: str, user_id: str, page_range: t
         return await fetch_viralchut_listing(domain, user_id, page_range)
 
     # 2. Bunkr
-    is_bunkr = (service == "bunkr" or any(x in domain.lower() for x in ["bunkr", "balbums"]))
+    is_bunkr = (service == "bunkr" or _is_bunkr_host(domain, include_cdn=False))
     if is_bunkr:
         if post_id:
             item_type = post_id.split('_')[0] if '_' in post_id else 'v'
@@ -2592,15 +2661,15 @@ async def resolve_redirect_url(url: str, headers: dict, client: httpx.AsyncClien
         logger.warning(f"Redirect resolution failed for {url}: {e}")
         return url
 async def resolve_bunkr_direct_url(f_url: str, headers: dict, client: httpx.AsyncClient = None) -> tuple[str, str]:
-    """Resolve Bunkr file page URL to a direct signed CDN download link using Lysagxra/BunkrDownloader algorithms."""
+    """Resolve Bunkr file page URL to a direct signed CDN download link."""
     close_client = False
     if client is None:
         client = httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25)
         close_client = True
     try:
-        resp = await client.get(f_url)
-        resp.raise_for_status()
-        html = resp.text
+        html, resolved_f_url = await _fetch_bunkr_html(f_url, client)
+        parsed_f = urlparse(resolved_f_url or f_url)
+        f_origin = f"{parsed_f.scheme or 'https'}://{parsed_f.netloc or 'bunkr.cr'}"
 
         soup = BeautifulSoup(html, 'html.parser')
 
@@ -2627,10 +2696,13 @@ async def resolve_bunkr_direct_url(f_url: str, headers: dict, client: httpx.Asyn
         base_url = None
         media_path = None
 
-        # 3. Strategy A: Check inline scripts for var jsCDN = "..." or mediafiles CDN
-        js_cdn_match = re.search(r'var\s+jsCDN\s*=\s*["\']([^"\']+)["\']', html)
+        # 3. Strategy A: Check inline scripts for jsCDN or mediafiles CDN
+        js_cdn_match = re.search(r'(?:var|let|const)\s+jsCDN\s*=\s*["\']([^"\']+)["\']', html)
         if not js_cdn_match:
-            js_cdn_match = re.search(r'["\'](https://[^"\']*?(?:bunkr|cdn\.cr)[^"\']*?/media/[^"\']+)["\']', html)
+            js_cdn_match = re.search(
+                r'["\'](https://[^"\']*?(?:bunkr|cdn\.cr|scdn\.st)[^"\']*?/media/[^"\']+)["\']',
+                html,
+            )
 
         if js_cdn_match:
             cdn_full = js_cdn_match.group(1).replace('\\/', '/')
@@ -2642,6 +2714,7 @@ async def resolve_bunkr_direct_url(f_url: str, headers: dict, client: httpx.Asyn
         # 4. Strategy B: Fallback to dl.bunkr.cr/api/_001_v2 API
         if not base_url:
             file_id = None
+            dl_api_url = BUNKR_DL_API
             script_tag = soup.find(lambda tag: tag.name == "script" and tag.has_attr("data-file-id"))
             if script_tag:
                 file_id = script_tag.get("data-file-id")
@@ -2654,32 +2727,38 @@ async def resolve_bunkr_direct_url(f_url: str, headers: dict, client: httpx.Asyn
                     m = re.search(r'/file/(\d+)', a['href'])
                     if m:
                         file_id = m.group(1)
+                        dl_parsed = urlparse(a['href'])
+                        if dl_parsed.netloc:
+                            dl_api_url = f"{dl_parsed.scheme or 'https'}://{dl_parsed.netloc}/api/_001_v2"
                         break
 
             if file_id:
                 api_headers = {
                     "Referer": BUNKR_DL_REFERER,
-                    "Origin": "https://bunkr.cr",
+                    "Origin": f_origin,
                     "Accept": "application/json",
                     "Accept-Encoding": "gzip, deflate"
                 }
-                api_res = await client.post(BUNKR_DL_API, json={'id': file_id}, headers=api_headers)
-                if api_res.status_code == 200:
-                    meta_res = api_res.json()
-                    raw_cdn = meta_res.get('mediafiles', '') + meta_res.get('path', '')
-                    if raw_cdn:
-                        parsed = urlparse(raw_cdn)
-                        base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                        media_path = parsed.path
-                        if meta_res.get('original') and not resolved_name:
-                            resolved_name = meta_res['original']
-                        logger.info(f"Bunkr resolved via API: {base_url}")
+                try:
+                    api_res = await client.post(dl_api_url, json={'id': file_id}, headers=api_headers)
+                    if api_res.status_code == 200:
+                        meta_res = api_res.json()
+                        raw_cdn = meta_res.get('mediafiles', '') + meta_res.get('path', '')
+                        if raw_cdn:
+                            parsed = urlparse(raw_cdn)
+                            base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                            media_path = parsed.path
+                            if meta_res.get('original') and not resolved_name:
+                                resolved_name = meta_res['original']
+                            logger.info(f"Bunkr resolved via API: {base_url}")
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(f"Bunkr API fallback failed ({exc})")
 
         # 5. Strategy C: Check HTML video/source/a download tags
         if not base_url:
             for src_el in soup.find_all(['source', 'video', 'a'], href=True) + soup.find_all(['source', 'video'], src=True):
                 href = src_el.get('src') or src_el.get('href')
-                if href and any(x in href for x in ['media-files', 'cdn.cr', '/media/']):
+                if href and any(x in href for x in ['media-files', 'cdn.cr', 'scdn.st', '/media/']):
                     parsed = urlparse(href)
                     base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                     media_path = parsed.path
@@ -2688,25 +2767,30 @@ async def resolve_bunkr_direct_url(f_url: str, headers: dict, client: httpx.Asyn
         if not base_url or not media_path:
             raise ValueError(f"Could not extract media CDN URL for {f_url}")
 
-        # 6. Request signature from glb-apisign.cdn.cr
+        # 6. Request signature using page-embedded signUrl first, falling back to BUNKR_SIGN_API
         clean_path = unquote(media_path)
         if not clean_path.startswith('/'):
             clean_path = '/' + clean_path
 
-        sign_headers = {"Referer": BUNKR_DL_REFERER, "Origin": "https://bunkr.cr"}
-        sign_resp = await client.get(f"{BUNKR_SIGN_API}?path={quote(clean_path)}", headers=sign_headers)
-        if sign_resp.status_code == 200:
-            sign_data = sign_resp.json()
-            token = sign_data.get('token')
-            ex = sign_data.get('ex')
-            if token and ex:
-                sep = "&" if "?" in base_url else "?"
-                direct_url = f"{base_url}{sep}token={token}&ex={ex}"
-            else:
-                direct_url = base_url
-        else:
-            logger.warning(f"Signature API returned {sign_resp.status_code}, using base URL")
-            direct_url = base_url
+        sign_headers = {"Referer": f"{f_origin}/", "Origin": f_origin, "Accept": "*/*"}
+        encoded_path = quote(clean_path, safe='')
+        direct_url = base_url
+        for sign_api in _extract_bunkr_sign_urls(html):
+            try:
+                sign_resp = await client.get(f"{sign_api}?path={encoded_path}", headers=sign_headers)
+                if sign_resp.status_code == 200:
+                    sign_data = sign_resp.json()
+                    token = sign_data.get('token')
+                    ex = sign_data.get('ex')
+                    if token and ex:
+                        sep = "&" if "?" in base_url else "?"
+                        direct_url = f"{base_url}{sep}token={token}&ex={ex}"
+                        break
+                else:
+                    logger.warning(f"Signature API {sign_api} returned {sign_resp.status_code}, trying next fallback")
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(f"Signature API {sign_api} failed ({exc}), trying next fallback")
+                continue
 
         if not resolved_name:
             resolved_name = Path(clean_path).name or f_url.split('/')[-1]
@@ -2917,17 +3001,14 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             )
 
         # 2. If Bunkr, resolve direct CDN signed URL dynamically
-        elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or "bunkr" in domain:
+        elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or _is_bunkr_host(domain, include_cdn=False):
             f_url = video.get("bunkr_f_url") or url
             try:
                 url, resolved_name = await resolve_bunkr_direct_url(f_url, headers, client=client)
                 if resolved_name:
                     video["name"] = sanitize(resolved_name)
                 logger.info(f"Resolved Bunkr direct URL for streaming: {f_url} -> {url[:60]}...")
-                headers["Referer"] = BUNKR_DL_REFERER
-                headers["Origin"] = "https://bunkr.cr"
-                headers["Sec-Fetch-Site"] = "cross-site"
-                headers["Accept"] = "*/*"
+                _apply_bunkr_media_headers(headers)
             except Exception as e:
                 logger.error(f"Failed to resolve Bunkr direct URL for {f_url}: {e}")
                 return {"status": "error_html", "error": str(e)}
@@ -2961,10 +3042,8 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
             url = resolved_url
             cdn_host = urlparse(url).netloc
             headers = get_headers(cdn_host, referer, is_media=True)
-            if any(x in cdn_host.lower() for x in ["bunkr", "balbums", "cdn.cr"]):
-                headers["Referer"] = BUNKR_DL_REFERER
-                headers["Origin"] = "https://bunkr.cr"
-                headers["Sec-Fetch-Site"] = "cross-site"
+            if _is_bunkr_host(cdn_host):
+                _apply_bunkr_media_headers(headers)
             elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
                 from gofile_scraper import build_gofile_media_headers
 
@@ -2980,7 +3059,7 @@ async def resolve_media_stream_info(domain: str, video: dict, client: httpx.Asyn
         req_headers = headers.copy()
         if "Range" not in req_headers:
             req_headers["Range"] = "bytes=0-1024"
-        if any(x in url.lower() for x in ["bunkr", "balbums", "cdn.cr"]):
+        if _is_bunkr_host(url):
             req_headers["Referer"] = BUNKR_DL_REFERER
             req_headers["Origin"] = "https://bunkr.cr"
 
@@ -3220,7 +3299,7 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
         )
 
     # If this is a Bunkr video, resolve the direct CDN signed URL dynamically
-    elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or "bunkr" in domain:
+    elif video.get("service") == "bunkr" or video.get("bunkr_f_url") or _is_bunkr_host(domain, include_cdn=False):
         f_url = video.get("bunkr_f_url") or url
         try:
             url, resolved_name = await resolve_bunkr_direct_url(f_url, headers, client=client)
@@ -3229,11 +3308,8 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
                 filepath = output_dir / f"{video['id']}_{video['name']}"
             logger.info(f"Resolved Bunkr direct URL: {f_url} -> {url[:60]}...")
             
-            # Apply Lysagxra/BunkrDownloader CDN download headers
-            headers["Referer"] = BUNKR_DL_REFERER
-            headers["Origin"] = "https://bunkr.cr"
-            headers["Sec-Fetch-Site"] = "cross-site"
-            headers["Accept"] = "*/*"
+            # Apply Bunkr CDN download headers
+            _apply_bunkr_media_headers(headers)
         except Exception as e:
             logger.error(f"Failed to resolve Bunkr direct URL for {f_url}: {e}")
             return "error_html"
@@ -3304,10 +3380,8 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
         url = resolved_url
         cdn_host = urlparse(url).netloc
         headers = get_headers(cdn_host, referer, is_media=True)
-        if any(x in cdn_host.lower() for x in ["bunkr", "balbums", "cdn.cr"]):
-            headers["Referer"] = BUNKR_DL_REFERER
-            headers["Origin"] = "https://bunkr.cr"
-            headers["Sec-Fetch-Site"] = "cross-site"
+        if _is_bunkr_host(cdn_host):
+            _apply_bunkr_media_headers(headers)
         elif video.get("service") == "gofile" or "gofile.io" in cdn_host.lower():
             from gofile_scraper import build_gofile_media_headers
 
@@ -3463,7 +3537,7 @@ async def download_video(domain: str, video: dict, output_dir: Path, pos: int = 
                     req_headers["Range"] = f"bytes={start_pos}-"
                 elif use_probe_range:
                     req_headers["Range"] = f"bytes=0-{probe_bytes - 1}"
-                if any(x in url.lower() for x in ["bunkr", "balbums", "cdn.cr"]):
+                if _is_bunkr_host(url):
                     req_headers["Referer"] = BUNKR_DL_REFERER
                     req_headers["Origin"] = "https://bunkr.cr"
 
